@@ -280,6 +280,41 @@ fn a_live_stream_of_speech_guesses_then_settles_every_word() {
     }
 }
 
+/// A voice note that stops mid-sentence, "I think we should send the draft to
+/// Marta before we": TinyASR's end-of-turn head hears the speaker cut off and
+/// writes "..." after "we". The recording and the stream's last settled words
+/// both end at "we".
+#[test]
+#[ignore = "needs models/en-ru-uk (scripts/fetch-test-pack.sh)"]
+fn speech_cut_off_mid_sentence_ends_without_the_dots() {
+    let note = fixture("voice_note_cut_off.ogg");
+    let pcm = decode_bytes(note.clone()).expect("the voice note decodes");
+    let mut input = recording("b1", "en", &note);
+    input.push_str(&stream_start("s1", "en", true));
+    for chunk in pcm.samples().chunks(1600) {
+        input.push_str(&audio_op("s1", chunk));
+    }
+    input.push_str(&stream_end("s1"));
+
+    let (events, code) = spawn(&["--pack", &pack()], &input);
+    assert_eq!(code, 0);
+    let Event::Result { text, .. } = &events[1] else {
+        panic!("expected a result, got {:?}", events[1]);
+    };
+    let last_settled = events.iter().rev().find_map(|event| match event {
+        Event::Segment {
+            text,
+            settled: true,
+            ..
+        } => Some(text),
+        _ => None,
+    });
+    for said in [Some(text), last_settled] {
+        let said = said.expect("words were settled");
+        assert!(said.ends_with(" before we"), "{said:?}");
+    }
+}
+
 #[test]
 #[ignore = "needs models/en-ru-uk (scripts/fetch-test-pack.sh)"]
 fn a_language_the_pack_lacks_is_refused_with_the_ones_it_has() {

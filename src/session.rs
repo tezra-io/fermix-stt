@@ -181,7 +181,7 @@ impl<R: BufRead, W: Write> Session<R, W> {
         match words {
             Ok(words) => self.out.write(&Event::Result {
                 id: id.to_string(),
-                text: live::text(&words),
+                text: live::text(&live::uncut(words)),
                 duration_ms: decoded.duration_ms(),
             }),
             Err(e) => self.fail(id, e.code(), e.to_string()),
@@ -246,7 +246,8 @@ impl<R: BufRead, W: Write> Session<R, W> {
         stretches: &mut Stretches,
         mut sent: u64,
     ) -> std::io::Result<Flow> {
-        if self.send(id, stretches, listener.finish(), &mut sent)? {
+        let events = live::finished(listener.finish());
+        if self.send(id, stretches, events, &mut sent)? {
             self.out.write(&Event::StreamDone {
                 id: id.to_string(),
                 segments: sent,

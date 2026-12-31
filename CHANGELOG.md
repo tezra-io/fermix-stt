@@ -31,6 +31,8 @@ spoken.
   settled (`final: true`), all with the stretch's start; `join` says whether a
   stretch is written straight after the text before it. A stream that is not
   live sends settled stretches only.
+- A recording, or a stream's last settled words, that stops mid-thought ends
+  at the last word: the "..." TinyASR writes after it is taken off.
 - `ping` is answered with `pong` at any time, including inside a recording or a
   stream.
 - An op that does not fit what is in flight ends it with an error carrying the

@@ -7,6 +7,9 @@
 //! the earlier one standing beside it. So each stretch of speech holds one
 //! start, the earliest seen since the stretch before it was settled, and every
 //! guess and the settled words of the stretch carry it.
+//!
+//! At the end of the audio TinyASR may write "..." after the last word, which
+//! the sidecar takes off ([`uncut`]).
 
 use crate::asr::EngineError;
 
@@ -128,6 +131,42 @@ pub fn text(words: &[tinyasr::Word]) -> String {
         out.push_str(&word.text);
     }
     out
+}
+
+/// What TinyASR writes after the audio's last word when its end-of-turn head
+/// hears the speaker stop mid-thought, at a stream's `finish` (`close_last`)
+/// and at a recording's end alike. The words end where the speaker stopped,
+/// so the sidecar takes it off.
+const CUT_OFF: &str = "...";
+
+/// The audio's last words without a trailing `CUT_OFF` on the last one; a
+/// last word that was only the dots goes. Nothing else changes.
+pub fn uncut(mut words: Vec<tinyasr::Word>) -> Vec<tinyasr::Word> {
+    let Some(last) = words.last_mut() else {
+        return words;
+    };
+    let Some(kept) = last.text.strip_suffix(CUT_OFF).map(str::len) else {
+        return words;
+    };
+    if kept == 0 {
+        words.pop();
+    } else {
+        last.text.truncate(kept);
+    }
+    words
+}
+
+/// A stream's `finish` events, with its last settled words [`uncut`]: they
+/// end the audio.
+pub fn finished(mut events: Vec<tinyasr::Event>) -> Vec<tinyasr::Event> {
+    let last = events.iter_mut().rev().find_map(|event| match event {
+        tinyasr::Event::Commit(words) => Some(words),
+        _ => None,
+    });
+    if let Some(words) = last {
+        *words = uncut(std::mem::take(words));
+    }
+    events
 }
 
 /// Seconds from the first audio to whole milliseconds.
@@ -291,6 +330,51 @@ mod tests {
         let mut s = Stretches::new(true);
         let err = s.take(Event::Replace(vec![])).unwrap_err();
         assert!(matches!(err, EngineError::Recognition(_)), "{err}");
+    }
+
+    fn texts(words: &[Word]) -> Vec<&str> {
+        words.iter().map(|w| w.text.as_str()).collect()
+    }
+
+    #[test]
+    fn the_dots_after_the_last_word_are_taken_off() {
+        let words = uncut(vec![word("before", 0.6, 0.9), word("we...", 0.9, 1.2)]);
+        assert_eq!(texts(&words), ["before", "we"]);
+        assert_eq!((words[1].start, words[1].end), (0.9, 1.2));
+    }
+
+    #[test]
+    fn only_the_three_dots_on_the_last_word_are_taken_off() {
+        for last in ["we", "we.", "we?", "we!", "we…", "we.."] {
+            let words = uncut(vec![word("So...", 0.1, 0.5), word(last, 0.6, 0.9)]);
+            assert_eq!(texts(&words), ["So...", last]);
+        }
+        assert!(uncut(vec![]).is_empty());
+    }
+
+    #[test]
+    fn a_last_word_of_dots_alone_goes() {
+        let words = uncut(vec![word("we", 0.9, 1.2), word("...", 1.2, 1.3)]);
+        assert_eq!(texts(&words), ["we"]);
+    }
+
+    #[test]
+    fn finish_takes_the_dots_off_its_last_settled_words_only() {
+        let events = finished(vec![
+            Event::Commit(vec![word("So...", 0.1, 0.5)]),
+            Event::Eou { at: 1.4, p: 0.1 },
+            Event::Commit(vec![word("before", 0.6, 0.9), word("we...", 0.9, 1.2)]),
+            partial(vec![]),
+        ]);
+        assert_eq!(
+            events,
+            [
+                Event::Commit(vec![word("So...", 0.1, 0.5)]),
+                Event::Eou { at: 1.4, p: 0.1 },
+                Event::Commit(vec![word("before", 0.6, 0.9), word("we", 0.9, 1.2)]),
+                partial(vec![]),
+            ]
+        );
     }
 
     #[test]

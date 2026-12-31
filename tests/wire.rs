@@ -459,6 +459,42 @@ fn a_silent_stream_completes_with_no_segments() {
     assert!(matches!(events[2], Event::StreamDone { segments: 0, .. }));
 }
 
+// TinyASR writes "..." after the audio's last word when its end-of-turn head
+// hears the speaker stop mid-thought. The words end where the speaker stopped.
+
+#[test]
+fn a_stream_cut_off_mid_thought_settles_without_the_dots() {
+    let engine = Scripted::new()
+        .hearing(vec![vec![Heard::Commit(vec![word("So...", 0.1, 0.5)])]])
+        .finishing(vec![
+            Heard::Eou { at: 1.4, p: 0.1 },
+            Heard::Commit(vec![word("before", 0.6, 0.9), word("we...", 0.9, 1.2)]),
+            guess(vec![], vec![]),
+        ]);
+    let events = drive(engine, &stream(true, 1));
+    assert_eq!(
+        segments(&events),
+        vec![
+            seg("So...", 100, 500, true),
+            seg("before we", 600, 1200, true)
+        ]
+    );
+}
+
+#[test]
+fn a_recording_cut_off_mid_thought_ends_without_the_dots() {
+    let engine = Scripted::new().saying(vec![
+        word("Call", 0.1, 0.3),
+        word("the", 0.3, 0.4),
+        word("client...", 0.4, 0.9),
+    ]);
+    let events = drive(engine, &recording("b1", "en", &wav_fixture()));
+    assert!(
+        matches!(&events[1], Event::Result { text, .. } if text == "Call the client"),
+        "{events:?}"
+    );
+}
+
 #[test]
 fn settled_words_rewritten_end_the_stream_with_an_internal_error() {
     let engine = Scripted::new().hearing(vec![vec![Heard::Replace(vec![word("x", 0.0, 0.1)])]]);
