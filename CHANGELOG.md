@@ -45,9 +45,11 @@ spoken.
 - Release packages carry TinyASR's and libopus's licenses.
 - On Linux the sidecar locks itself before `hello`: Landlock lets it read the
   pack folder and no other file (on aarch64, also `/proc/cpuinfo` for libopus),
-  and seccomp refuses sockets and other IPC endpoints, io_uring, `exec` and
-  reaching into another process. A kernel that cannot hold the lock is a
-  refusal, exit code 4, before `hello`.
+  and seccomp refuses sockets and other IPC endpoints, io_uring, `exec`,
+  reaching into another process (a signal to it included), truncating a file
+  or changing its mode, owner, times or extended attributes, and typing into a
+  terminal. A kernel that cannot hold the lock is a refusal, exit code 4,
+  before `hello`.
 
 ### Removed
 

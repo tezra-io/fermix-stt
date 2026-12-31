@@ -52,7 +52,10 @@ listing folders beneath the pack folder, and on aarch64 reading `/proc/cpuinfo`,
 where libopus looks up the CPU's features: no other file opens, and no file
 opens for writing. seccomp refuses, with `EPERM`, the calls that open a socket or
 another IPC endpoint, set up io_uring, run a program or reach into another
-process. A kernel that cannot hold either part is a refusal: one line on
+process (signal it, change its limits), the calls that change a file's length,
+mode, owner, times or extended attributes, which Landlock V1 does not check,
+and typing into a terminal (`TIOCSTI`). The sidecar may still signal itself, as
+an abort does. A kernel that cannot hold either part is a refusal: one line on
 stderr and exit code 4, before `hello`. A pack folder that does not exist is no
 refusal: the lock then allows no file, and each request fails with
 `model_load_failed`. On macOS the daemon starts the sidecar under a Seatbelt

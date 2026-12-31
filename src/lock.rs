@@ -5,9 +5,12 @@
 //!   handles every filesystem right of ABI V1 and allows only reading files and
 //!   listing folders beneath the pack. V1 is a hard requirement: a kernel that
 //!   cannot enforce all of it is a refusal.
-//! - seccomp: no socket or other IPC endpoint, no `exec`, no reaching into
-//!   another process. Every other call is allowed. A refused call fails with
-//!   `EPERM`, so it can be told apart from Landlock's `EACCES`.
+//! - seccomp: what Landlock V1 leaves open. No socket or other IPC endpoint, no
+//!   `exec`, no reaching into another process (its memory, its file
+//!   descriptors, a signal to it, its limits), no change to any file's length,
+//!   mode, owner, times or extended attributes (V1 checks none of these), and
+//!   no typing into a terminal. Every other call is allowed. A refused call
+//!   fails with `EPERM`, so it can be told apart from Landlock's `EACCES`.
 //!
 //! Both bind the calling thread and every thread and process it starts later,
 //! so `main` calls [`apply`] before any other thread exists. There is one path:
@@ -17,8 +20,11 @@
 //! through the real-speech tests, on x86_64 and aarch64: the two pack files,
 //! and on aarch64 `/proc/cpuinfo` (see `CPUINFO`). TinyASR runs on one thread,
 //! so the CPU topology it reads from `/proc` and `/sys` for a thread pool is
-//! never read.
+//! never read. The same traces show none of the calls refused here once
+//! locked: no signal, no `ioctl`, no `ftruncate`, and `prlimit64` only on
+//! itself, at start.
 
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::Path;
 
@@ -26,7 +32,10 @@ use landlock::{
     ABI, Access, AccessFs, BitFlags, CompatLevel, Compatible, PathBeneath, PathFd, PathFdError,
     Ruleset, RulesetAttr, RulesetCreated, RulesetCreatedAttr, RulesetStatus, make_bitflags,
 };
-use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
+use seccompiler::{
+    BackendError, BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition,
+    SeccompFilter, SeccompRule, TargetArch,
+};
 
 /// What the pack folder allows: reading its files and listing it. Not
 /// `Execute`, which `AccessFs::from_read` would add.
@@ -43,8 +52,16 @@ const CPUINFO: &str = "/proc/cpuinfo";
 /// probe can tell which part refused it.
 const REFUSED: u32 = libc::EPERM as u32;
 
-/// The calls the filter refuses, by the build target's numbers.
-const DENIED: [i64; 20] = [
+/// Calls newer than the libc crate's table (Linux 6.13 and 6.17), by the
+/// kernel's numbers, the same on x86_64 and aarch64 (`syscall_64.tbl`,
+/// `scripts/syscall.tbl`). An older kernel has none of them.
+const SYS_SETXATTRAT: i64 = 463;
+const SYS_REMOVEXATTRAT: i64 = 466;
+const SYS_FILE_SETATTR: i64 = 469;
+
+/// The calls the filter refuses whatever their arguments, by the build
+/// target's numbers.
+const DENIED: [i64; 41] = [
     // Network and IPC endpoints. Without `socket` and `socketpair` no socket
     // can exist; the rest refuse one handed down at spawn.
     libc::SYS_socket,
@@ -70,20 +87,72 @@ const DENIED: [i64; 20] = [
     libc::SYS_process_vm_readv,
     libc::SYS_process_vm_writev,
     libc::SYS_pidfd_getfd,
+    // A signal to any process, the daemon's say. The sidecar's own abort
+    // signals through `tgkill`, which `rules` allows for this process.
+    libc::SYS_kill,
+    libc::SYS_tkill,
+    libc::SYS_pidfd_send_signal,
+    libc::SYS_rt_sigqueueinfo,
+    // A file's length, mode, owner, times and extended attributes: Landlock V1
+    // checks none of them, so a file outside the pack could be zeroed (the
+    // daemon's config or database). The sidecar's own descriptors are the pack,
+    // read-only, and its stdio pipes, so `ftruncate` goes too.
+    libc::SYS_truncate,
+    libc::SYS_ftruncate,
+    libc::SYS_fchmod,
+    libc::SYS_fchmodat,
+    libc::SYS_fchmodat2,
+    libc::SYS_fchown,
+    libc::SYS_fchownat,
+    libc::SYS_utimensat,
+    libc::SYS_setxattr,
+    libc::SYS_lsetxattr,
+    libc::SYS_fsetxattr,
+    libc::SYS_removexattr,
+    libc::SYS_lremovexattr,
+    libc::SYS_fremovexattr,
+    SYS_SETXATTRAT,
+    SYS_REMOVEXATTRAT,
+    SYS_FILE_SETATTR,
+];
+
+/// x86_64 only: the older path calls for mode, owner and times, which aarch64
+/// has no numbers for (it has only the `*at` calls above).
+#[cfg(target_arch = "x86_64")]
+const DENIED_X86_64: [i64; 6] = [
+    libc::SYS_chmod,
+    libc::SYS_chown,
+    libc::SYS_lchown,
+    libc::SYS_utime,
+    libc::SYS_utimes,
+    libc::SYS_futimesat,
 ];
 
 /// x86_64 only. The x32 ABI enters the same kernel under the same audit arch,
 /// so the filter's arch check lets it through. It numbers a call as its x86_64
 /// number with this bit set, so each refused call is refused under that number
-/// too.
+/// too, with the same rules.
 #[cfg(target_arch = "x86_64")]
 const X32_SYSCALL_BIT: i64 = 0x4000_0000;
 
-/// x86_64 only: the calls above that x32 numbers on its own (the kernel's
-/// `syscall_64.tbl`, 512 and up): execve, ptrace, process_vm_readv,
-/// process_vm_writev, execveat. They also take `X32_SYSCALL_BIT`.
+/// x86_64 only: the refused calls that x32 numbers on its own (the kernel's
+/// `syscall_64.tbl`, 512 and up), each with the x86_64 call whose rules it
+/// takes. They also take `X32_SYSCALL_BIT`.
 #[cfg(target_arch = "x86_64")]
-const X32_OWN: [i64; 5] = [520, 521, 539, 540, 545];
+const X32_OWN: [(i64, i64); 8] = [
+    (514, libc::SYS_ioctl),
+    (520, libc::SYS_execve),
+    (521, libc::SYS_ptrace),
+    (524, libc::SYS_rt_sigqueueinfo),
+    (536, libc::SYS_rt_tgsigqueueinfo),
+    (539, libc::SYS_process_vm_readv),
+    (540, libc::SYS_process_vm_writev),
+    (545, libc::SYS_execveat),
+];
+
+/// Each refused call and when: with no rule it is refused whatever its
+/// arguments, with rules when any one of them matches.
+type Rules = BTreeMap<i64, Vec<SeccompRule>>;
 
 /// Why the process could not lock itself.
 #[derive(Debug, thiserror::Error)]
@@ -102,11 +171,12 @@ pub enum LockError {
     Seccomp(#[from] seccompiler::Error),
 }
 
-/// Locks this process to reading `pack`, with no socket and no `exec`. Call it
-/// before any other thread exists.
+/// Locks this process to reading `pack`, with no socket, no `exec`, no signal
+/// to another process and no change to any file. Call it before any other
+/// thread exists.
 pub fn apply(pack: &Path) -> Result<(), LockError> {
     restrict_files(pack)?;
-    deny_syscalls()
+    deny_syscalls(std::process::id())
 }
 
 fn restrict_files(pack: &Path) -> Result<(), LockError> {
@@ -141,20 +211,19 @@ fn allow(
     }
 }
 
-fn deny_syscalls() -> Result<(), LockError> {
-    let program = filter().map_err(seccompiler::Error::from)?;
+fn deny_syscalls(pid: u32) -> Result<(), LockError> {
+    let program = filter(pid).map_err(seccompiler::Error::from)?;
     seccompiler::apply_filter(&program)?;
     Ok(())
 }
 
-/// Allows every call but the denied ones, which fail with `REFUSED`. A call
+/// Allows every call but the refused ones, which fail with `REFUSED`. A call
 /// made under another arch (i386 on x86_64, AArch32 on aarch64) kills the
 /// process: seccompiler checks the arch first.
-fn filter() -> Result<BpfProgram, seccompiler::BackendError> {
+fn filter(pid: u32) -> Result<BpfProgram, BackendError> {
     let arch = TargetArch::try_from(std::env::consts::ARCH)?;
-    let rules = denied().into_iter().map(|nr| (nr, Vec::new())).collect();
     SeccompFilter::new(
-        rules,
+        with_x32(rules(pid)?),
         SeccompAction::Allow,
         SeccompAction::Errno(REFUSED),
         arch,
@@ -162,13 +231,92 @@ fn filter() -> Result<BpfProgram, seccompiler::BackendError> {
     .try_into()
 }
 
+/// The refused calls by the build target's numbers: `DENIED` whatever their
+/// arguments, and four more only for some:
+///
+/// - `tgkill` and `rt_tgsigqueueinfo`, unless to a thread of this process
+///   (`pid`, taken at [`apply`]): Rust's abort raises `SIGABRT` through
+///   glibc's `tgkill(getpid(), gettid(), SIGABRT)`.
+/// - `prlimit64`, unless on this process (0 or `pid`): lowering the daemon's
+///   CPU limit would have the kernel kill it.
+/// - `ioctl` with `TIOCSTI`, which types into a terminal; a dev run's stdio
+///   may be one.
+///
+/// Each compares the argument's low 32 bits, all the kernel reads of a pid or
+/// an `ioctl` request: a request with high bits set is still `TIOCSTI`.
+fn rules(pid: u32) -> Result<Rules, BackendError> {
+    let mut rules: Rules = denied().into_iter().map(|nr| (nr, Vec::new())).collect();
+    let pid = u64::from(pid);
+    let to_another = || SeccompRule::new(vec![low32(0, SeccompCmpOp::Ne, pid)?]);
+    rules.insert(libc::SYS_tgkill, vec![to_another()?]);
+    rules.insert(libc::SYS_rt_tgsigqueueinfo, vec![to_another()?]);
+    let not_self = vec![
+        low32(0, SeccompCmpOp::Ne, 0)?,
+        low32(0, SeccompCmpOp::Ne, pid)?,
+    ];
+    rules.insert(libc::SYS_prlimit64, vec![SeccompRule::new(not_self)?]);
+    let typing = low32(1, SeccompCmpOp::Eq, libc::TIOCSTI)?;
+    rules.insert(libc::SYS_ioctl, vec![SeccompRule::new(vec![typing])?]);
+    Ok(rules)
+}
+
+/// A condition on the low 32 bits of argument `index`.
+fn low32(index: u8, op: SeccompCmpOp, value: u64) -> Result<SeccompCondition, BackendError> {
+    SeccompCondition::new(index, SeccompCmpArgLen::Dword, op, value)
+}
+
 #[cfg(target_arch = "x86_64")]
 fn denied() -> Vec<i64> {
-    let x32 = DENIED.iter().chain(&X32_OWN).map(|nr| nr | X32_SYSCALL_BIT);
-    DENIED.iter().copied().chain(x32).collect()
+    DENIED.iter().chain(&DENIED_X86_64).copied().collect()
 }
 
 #[cfg(not(target_arch = "x86_64"))]
 fn denied() -> Vec<i64> {
     DENIED.to_vec()
+}
+
+/// Every rule again under its x32 number, and the x32 ABI's own numbers with
+/// the rules of the call each one is.
+#[cfg(target_arch = "x86_64")]
+fn with_x32(native: Rules) -> Rules {
+    let own = X32_OWN.iter().map(|(nr, call)| (*nr, native[call].clone()));
+    let x32: Vec<(i64, Vec<SeccompRule>)> = native
+        .iter()
+        .map(|(nr, rules)| (*nr, rules.clone()))
+        .chain(own)
+        .map(|(nr, rules)| (nr | X32_SYSCALL_BIT, rules))
+        .collect();
+    native.into_iter().chain(x32).collect()
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn with_x32(native: Rules) -> Rules {
+    native
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_filter_compiles_for_this_target() {
+        assert!(!filter(std::process::id()).expect("it compiles").is_empty());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn every_x32_number_takes_the_rules_of_the_call_it_is() {
+        let native = rules(1234).expect("the rules build");
+        for (nr, call) in X32_OWN {
+            assert!(
+                native.contains_key(&call),
+                "x32's {nr} is {call}, not refused"
+            );
+        }
+        let all = with_x32(native.clone());
+        for (nr, rules) in &native {
+            assert_eq!(all.get(&(nr | X32_SYSCALL_BIT)), Some(rules), "{nr}");
+        }
+        assert_eq!(all.len(), 2 * native.len() + X32_OWN.len());
+    }
 }
