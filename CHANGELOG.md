@@ -9,6 +9,8 @@ The wire `protocol_version` is versioned separately from this crate; see
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-31
+
 Implements `protocol_version` 2. Recognition is TinyASR in place of
 sherpa-onnx and Parakeet, and a live stream now shows words while they are
 spoken.
