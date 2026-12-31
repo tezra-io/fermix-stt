@@ -68,16 +68,8 @@ jobs:
       - name: Test real speech
         run: cargo test --release --locked -- --include-ignored
 
-      - name: Refuse a hand-edited protocol export
-        # protocol/ is the daemon's export. A change here must come from
-        # re-vendoring it, in the same change as the daemon's bump.
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          git fetch --no-tags origin "$BASE_REF"
-          if git diff --name-only "origin/${BASE_REF}...HEAD" -- protocol/ | grep -q .; then
-            echo "::error::protocol/ is vendored from the fermix daemon and must not be edited here."
-            echo "Re-vendor the daemon's export instead, and say so in the PR body."
-            exit 1
-          fi
+      - name: Check protocol/ is the daemon's export
+        # protocol/ is the daemon's export, byte for byte, at the engine commit
+        # protocol.source names: a hand edit fails, and so does a re-vendor
+        # whose pin was not moved with it.
+        run: scripts/verify-protocol.sh

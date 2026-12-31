@@ -47,6 +47,10 @@ spoken.
 - `scripts/fetch-test-pack.sh` and tests that recognize real speech with the
   en-ru-uk pack; CI and every release build run them.
 - Release packages carry TinyASR's and libopus's licenses.
+- `protocol.source` and `scripts/verify-protocol.sh`: CI checks that `protocol/`
+  is byte for byte the daemon's export at the engine commit the file names. It
+  replaces a check that refused any change under `protocol/`, a correct
+  re-vendor included.
 - On Linux the sidecar locks itself before `hello`: Landlock lets it read the
   pack folder and no other file (on aarch64, also `/proc/cpuinfo` for libopus),
   and seccomp refuses sockets and other IPC endpoints, io_uring, `exec`,

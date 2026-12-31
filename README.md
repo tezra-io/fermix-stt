@@ -25,6 +25,11 @@ byte-exact `fixtures/*.json`. **Do not edit anything under `protocol/`.** Fermix
 defines the wire; this repo implements it, and the daemon refuses a mismatched
 `hello` and tears the process down.
 
+`protocol.source` names the engine commit it was copied from, and
+`scripts/verify-protocol.sh` (run by CI) checks that `protocol/` holds exactly
+the files under `apps/fermix_core/priv/stt/` at that commit. To re-vendor, copy
+that folder over `protocol/` and move the pin in the same change.
+
 `src/protocol.rs` is tested against those fixtures: every one must decode into
 this crate's types and re-encode to the *same bytes*, trailing newline included,
 and `PROTOCOL_VERSION` is parsed back out of `PROTOCOL.md`. A rename or a type
@@ -96,7 +101,8 @@ sidecar does.
 - The wire `protocol_version` pins them. There is no negotiation: the daemon
   refuses any other version and tears the sidecar down. Bump it only on a
   wire-incompatible change, in lockstep with the daemon's `@protocol_version`,
-  and re-vendor `protocol/` here in the same change.
+  and re-vendor `protocol/` here, with its `protocol.source`, in the same
+  change.
 - **Release order is sidecar first.** Tag `v<version>` here, let `release.yml`
   build the three targets (macos-aarch64, linux-x86_64, linux-aarch64), then pin
   that tag *and* the per-target `sha256` in fermix's downloader. Fermix pins a
