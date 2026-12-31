@@ -13,6 +13,7 @@
 //! - [`live`] — TinyASR's live events as the protocol's segments.
 //! - [`decode`] / [`opus`] / [`resample`] / [`pcm`] — container to 16 kHz mono PCM.
 //! - [`asr`] / [`engine`] — the recognition seam and TinyASR behind it.
+//! - `lock` — Linux only: Landlock and seccomp, applied before `hello`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -21,6 +22,8 @@ pub mod asr;
 pub mod decode;
 pub mod engine;
 pub mod live;
+#[cfg(target_os = "linux")]
+pub mod lock;
 pub mod ndjson;
 pub mod opus;
 pub mod pcm;

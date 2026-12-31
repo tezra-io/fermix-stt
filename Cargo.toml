@@ -41,6 +41,17 @@ version = "0.6"
 default-features = false
 features = ["aac", "adpcm", "alac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav"]
 
+# The Linux self-lock before `hello` (src/lock.rs). macOS needs none of them:
+# the daemon starts the sidecar under Seatbelt.
+[target.'cfg(target_os = "linux")'.dependencies]
+# Landlock: the pack folder, read-only, and no other file (MIT OR Apache-2.0).
+landlock = "0.4"
+# seccomp-bpf, compiled by Firecracker's pure-Rust compiler: no socket, no exec
+# (Apache-2.0 OR BSD-3-Clause).
+seccompiler = "0.5"
+# The syscall numbers the filter refuses, for the build target (MIT OR Apache-2.0).
+libc = "0.2"
+
 [dev-dependencies]
 serde_json = "1"
 

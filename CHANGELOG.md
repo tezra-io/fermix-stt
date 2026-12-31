@@ -43,6 +43,11 @@ spoken.
 - `scripts/fetch-test-pack.sh` and tests that recognize real speech with the
   en-ru-uk pack; CI and every release build run them.
 - Release packages carry TinyASR's and libopus's licenses.
+- On Linux the sidecar locks itself before `hello`: Landlock lets it read the
+  pack folder and no other file (on aarch64, also `/proc/cpuinfo` for libopus),
+  and seccomp refuses sockets and other IPC endpoints, io_uring, `exec` and
+  reaching into another process. A kernel that cannot hold the lock is a
+  refusal, exit code 4, before `hello`.
 
 ### Removed
 

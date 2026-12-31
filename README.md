@@ -46,6 +46,18 @@ pack at `transcribe` and at `stream_start`, never before `hello`; a missing or
 unreadable file is `model_load_failed`. A language the pack does not have is
 `bad_request`, and its message lists the pack's language codes.
 
+**Linux lock.** On Linux the sidecar locks itself before `hello`. Landlock
+handles every filesystem right of ABI V1 and allows only reading files and
+listing folders beneath the pack folder, and on aarch64 reading `/proc/cpuinfo`,
+where libopus looks up the CPU's features: no other file opens, and no file
+opens for writing. seccomp refuses, with `EPERM`, the calls that open a socket or
+another IPC endpoint, set up io_uring, run a program or reach into another
+process. A kernel that cannot hold either part is a refusal: one line on
+stderr and exit code 4, before `hello`. A pack folder that does not exist is no
+refusal: the lock then allows no file, and each request fails with
+`model_load_failed`. On macOS the daemon starts the sidecar under a Seatbelt
+profile instead.
+
 ## Build and test
 
 ```sh
@@ -65,10 +77,12 @@ live stream) through the binary:
 
 ```sh
 scripts/fetch-test-pack.sh        # once: models/en-ru-uk, checked against its sha256
-cargo test -- --include-ignored
+cargo test --release -- --include-ignored
 ```
 
-CI runs both on macOS and Linux, and `release.yml` runs both again with each
+Real recognition is tested on the release build: a debug build on a small
+machine is too slow for TinyASR to guess at a stretch before it settles. CI
+runs both on macOS and Linux, and `release.yml` runs both again with each
 target's release build before it is signed and published.
 
 ## Paired release with fermix
@@ -96,6 +110,7 @@ sidecar does.
 ```
 src/
   main.rs         entry point: --pack <dir>; stdout is the protocol, stderr diagnostics
+  lock.rs         Linux only: Landlock and seccomp, applied before hello
   session.rs      dispatch loop: one request in flight, one reply per request
   ndjson.rs       line framing both ways, with the 8 MiB ceiling
   protocol.rs     serde types for every event and op (+ the fixture round trip)

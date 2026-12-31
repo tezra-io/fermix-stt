@@ -122,6 +122,29 @@ fn any_other_argument_list_exits_two() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lock_that_cannot_be_applied_exits_four_before_hello() {
+    // A file where the pack folder should be: Landlock cannot allow listing a
+    // file, so the lock fails before anything reaches stdout.
+    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/speech_pangram.mp3");
+    let output = Command::new(env!("CARGO_BIN_EXE_fermix-stt"))
+        .args(["--pack", file.to_str().expect("a UTF-8 path")])
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the sidecar");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(4), "{stderr}");
+    assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+    assert!(
+        stderr
+            .lines()
+            .any(|l| l.starts_with("fermix-stt: cannot lock the process") && l.contains("landlock")),
+        "{stderr}"
+    );
+}
+
 // Real speech, with the pack.
 
 fn pack() -> String {

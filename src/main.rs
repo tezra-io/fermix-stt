@@ -14,6 +14,10 @@ use fermix_stt::{VERSION, engine, session};
 const EXIT_USAGE: u8 = 2;
 /// Exit code for a failed stdin/stdout pipe.
 const EXIT_IO: u8 = 3;
+/// Exit code for a lock the kernel cannot hold: PROTOCOL.md's refusal before
+/// `hello`.
+#[cfg(target_os = "linux")]
+const EXIT_LOCK: u8 = 4;
 
 fn main() -> ExitCode {
     match parse_args(std::env::args().skip(1)) {
@@ -61,6 +65,13 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Mode, String> {
 
 fn serve(pack: PathBuf) -> ExitCode {
     eprintln!("fermix-stt {VERSION} starting, pack={}", pack.display());
+
+    // On macOS the daemon confines the process with Seatbelt instead.
+    #[cfg(target_os = "linux")]
+    if let Err(e) = fermix_stt::lock::apply(&pack) {
+        eprintln!("fermix-stt: cannot lock the process, refusing: {e}");
+        return ExitCode::from(EXIT_LOCK);
+    }
 
     let stdin = BufReader::new(io::stdin().lock());
     let stdout = io::stdout().lock();

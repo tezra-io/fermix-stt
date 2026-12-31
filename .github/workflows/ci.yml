@@ -45,8 +45,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # The crate only: `--all` would also check vendor/tinyasr, which is kept as
+      # it was vendored.
       - name: Format
-        run: cargo fmt --all --check
+        run: cargo fmt --check
 
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
@@ -58,7 +60,13 @@ jobs:
         run: scripts/fetch-test-pack.sh
 
       - name: Test
-        run: cargo test --locked -- --include-ignored
+        run: cargo test --locked
+
+      # Real recognition runs on the release build, as release.yml runs it: a
+      # debug build on a two-core runner is too slow for TinyASR to guess at a
+      # stretch before it settles.
+      - name: Test real speech
+        run: cargo test --release --locked -- --include-ignored
 
       - name: Refuse a hand-edited protocol export
         # protocol/ is the daemon's export. A change here must come from
