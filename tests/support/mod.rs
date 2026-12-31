@@ -1,116 +1,195 @@
-//! Shared helpers for the integration tests: scripted sessions and stub
-//! engines. Nothing here touches the network, a model, or a native library.
+//! Shared helpers for the integration tests: a scripted engine and the op
+//! lines the daemon sends. Nothing here touches the network or a pack.
 
 #![allow(dead_code)]
 
+use std::cell::RefCell;
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use fermix_stt::asr::{Engine, EngineError, Recognizer};
-use fermix_stt::protocol::Event;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use fermix_stt::asr::{Engine, EngineError, Listener, Pack};
+use fermix_stt::protocol::{Event, MAX_FRAME_BYTES};
 use fermix_stt::session;
-use fermix_stt::vad::{EnergyParams, EnergySegmenter, Segmenter};
+use tinyasr::{Event as Heard, Word};
 
-/// What a [`StubEngine`] should do when asked to recognize.
-#[derive(Debug, Clone)]
-pub enum Behavior {
-    /// Return this text for every utterance.
-    Text(String),
-    /// Fail to load the model.
-    FailLoad,
-    /// Load fine, then fail recognition.
-    FailRecognize,
+/// The pack folder every in-process session is given; the scripted engine
+/// only records it.
+pub const PACK: &str = "/packs/en-ru-uk";
+
+/// What the scripted engine was asked to do.
+#[derive(Debug, Default, Clone)]
+pub struct Asked {
+    /// Every folder `load` was given.
+    pub loads: Vec<PathBuf>,
+    /// Every language a recording or a stream asked for.
+    pub languages: Vec<String>,
+    /// The samples of each recording recognized.
+    pub recordings: Vec<usize>,
+    /// The samples pushed into streams, in all.
+    pub pushed: usize,
 }
 
-/// An engine with no model behind it, used to drive the wire.
-#[derive(Debug, Clone)]
-pub struct StubEngine {
-    behavior: Behavior,
+/// An engine that says what it is scripted to: TinyASR's own events, with no
+/// pack behind them.
+#[derive(Clone)]
+pub struct Scripted {
+    languages: Vec<&'static str>,
+    loads: bool,
+    words: Vec<Word>,
+    pushes: Vec<Vec<Heard>>,
+    finish: Vec<Heard>,
+    asked: Rc<RefCell<Asked>>,
 }
 
-impl StubEngine {
-    /// An engine that transcribes everything as `text`.
-    pub fn saying(text: &str) -> Box<dyn Engine> {
-        Box::new(Self {
-            behavior: Behavior::Text(text.to_string()),
-        })
-    }
-
-    /// An engine whose model directory never loads.
-    pub fn failing_to_load() -> Box<dyn Engine> {
-        Box::new(Self {
-            behavior: Behavior::FailLoad,
-        })
-    }
-
-    /// An engine that loads but cannot recognize.
-    pub fn failing_to_recognize() -> Box<dyn Engine> {
-        Box::new(Self {
-            behavior: Behavior::FailRecognize,
-        })
-    }
-}
-
-impl Engine for StubEngine {
-    fn name(&self) -> &'static str {
-        "stub"
-    }
-
-    fn load(&self, model_dir: &Path) -> Result<Box<dyn Recognizer>, EngineError> {
-        match &self.behavior {
-            Behavior::FailLoad => Err(EngineError::ModelLoad {
-                dir: model_dir.display().to_string(),
-                detail: "stub refuses every model".to_string(),
-            }),
-            other => Ok(Box::new(StubRecognizer {
-                behavior: other.clone(),
-            })),
+impl Scripted {
+    /// A pack with `en`, `ru` and `uk` that hears nothing.
+    pub fn new() -> Self {
+        Self {
+            languages: vec!["en", "ru", "uk"],
+            loads: true,
+            words: Vec::new(),
+            pushes: Vec::new(),
+            finish: Vec::new(),
+            asked: Rc::default(),
         }
     }
 
-    fn segmenter(&self) -> Result<Box<dyn Segmenter>, EngineError> {
-        Ok(Box::new(EnergySegmenter::new(EnergyParams::default())))
+    /// Every recording is these words.
+    pub fn saying(mut self, words: Vec<Word>) -> Self {
+        self.words = words;
+        self
     }
-}
 
-struct StubRecognizer {
-    behavior: Behavior,
-}
+    /// The n-th push into a stream answers with `pushes[n]`, later ones with nothing.
+    pub fn hearing(mut self, pushes: Vec<Vec<Heard>>) -> Self {
+        self.pushes = pushes;
+        self
+    }
 
-impl StubRecognizer {
-    fn answer(&self) -> Result<String, EngineError> {
-        match &self.behavior {
-            Behavior::Text(text) => Ok(text.clone()),
-            Behavior::FailRecognize => Err(EngineError::Recognition(
-                "stub cannot recognize".to_string(),
-            )),
-            Behavior::FailLoad => unreachable!("a failing load never produces a recognizer"),
+    /// `stream_end` answers with these.
+    pub fn finishing(mut self, finish: Vec<Heard>) -> Self {
+        self.finish = finish;
+        self
+    }
+
+    /// The pack never loads.
+    pub fn unloadable(mut self) -> Self {
+        self.loads = false;
+        self
+    }
+
+    /// What the engine was asked, shared with the session that owns it.
+    pub fn asked(&self) -> Rc<RefCell<Asked>> {
+        Rc::clone(&self.asked)
+    }
+
+    fn check(&self, language: &str) -> Result<(), EngineError> {
+        self.asked.borrow_mut().languages.push(language.to_string());
+        if self.languages.contains(&language) {
+            return Ok(());
         }
+        Err(EngineError::Language(format!(
+            "this pack has no language {language:?}; it has {}",
+            self.languages.join(", ")
+        )))
     }
 }
 
-impl Recognizer for StubRecognizer {
-    fn transcribe_batch(&mut self, _pcm: &[i16]) -> Result<String, EngineError> {
-        self.answer()
+impl Engine for Scripted {
+    fn load(&self, dir: &Path) -> Result<Box<dyn Pack>, EngineError> {
+        self.asked.borrow_mut().loads.push(dir.to_path_buf());
+        if !self.loads {
+            return Err(EngineError::PackLoad {
+                dir: dir.display().to_string(),
+                detail: "the scripted pack never loads".to_string(),
+            });
+        }
+        Ok(Box::new(self.clone()))
+    }
+}
+
+impl Pack for Scripted {
+    fn transcribe(&self, language: &str, pcm: &[f32]) -> Result<Vec<Word>, EngineError> {
+        self.check(language)?;
+        self.asked.borrow_mut().recordings.push(pcm.len());
+        Ok(self.words.clone())
     }
 
-    fn transcribe_segment(&mut self, _pcm: &[i16]) -> Result<String, EngineError> {
-        self.answer()
+    fn listen<'p>(&'p self, language: &str) -> Result<Box<dyn Listener + 'p>, EngineError> {
+        self.check(language)?;
+        Ok(Box::new(ScriptedListener {
+            script: self,
+            next: 0,
+        }))
     }
+}
+
+struct ScriptedListener<'p> {
+    script: &'p Scripted,
+    next: usize,
+}
+
+impl Listener for ScriptedListener<'_> {
+    fn push(&mut self, pcm: &[f32]) -> Vec<Heard> {
+        self.script.asked.borrow_mut().pushed += pcm.len();
+        let heard = self.script.pushes.get(self.next).cloned();
+        self.next += 1;
+        heard.unwrap_or_default()
+    }
+
+    fn finish(&mut self) -> Vec<Heard> {
+        self.script.finish.clone()
+    }
+}
+
+/// A word heard from `start` to `end` seconds, written after a space.
+pub fn word(text: &str, start: f32, end: f32) -> Word {
+    Word {
+        text: text.to_string(),
+        start,
+        end,
+        join: false,
+    }
+}
+
+/// A word written straight after the one before it.
+pub fn joined(text: &str, start: f32, end: f32) -> Word {
+    Word {
+        join: true,
+        ..word(text, start, end)
+    }
+}
+
+/// A guess: `open` words, then the streaming pass's `tail`.
+pub fn guess(open: Vec<Word>, tail: Vec<Word>) -> Heard {
+    Heard::Partial { open, tail }
 }
 
 /// Run a whole session in-process against `input` and return the raw stdout.
-pub fn drive_raw(engine: Box<dyn Engine>, input: &str) -> Vec<u8> {
+pub fn drive_raw(engine: Scripted, input: &str) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
-    session::run(engine, BufReader::new(input.as_bytes()), &mut out, "9.9.9")
-        .expect("the session must not fail on a healthy pipe");
+    session::run(
+        Box::new(engine),
+        Path::new(PACK),
+        BufReader::new(input.as_bytes()),
+        &mut out,
+        "9.9.9",
+    )
+    .expect("the session must not fail on a healthy pipe");
     out
 }
 
-/// Run a whole session in-process and decode every event it emitted.
-pub fn drive(engine: Box<dyn Engine>, input: &str) -> Vec<Event> {
-    let raw = drive_raw(engine, input);
-    String::from_utf8(raw)
+/// Run a whole session in-process and decode every event it sent.
+pub fn drive(engine: Scripted, input: &str) -> Vec<Event> {
+    events(&drive_raw(engine, input))
+}
+
+/// Every line of `raw` as an event.
+pub fn events(raw: &[u8]) -> Vec<Event> {
+    std::str::from_utf8(raw)
         .expect("stdout must be UTF-8")
         .lines()
         .map(|line| {
@@ -119,45 +198,81 @@ pub fn drive(engine: Box<dyn Engine>, input: &str) -> Vec<Event> {
         .collect()
 }
 
-/// One `audio` op carrying `samples` as base64 s16le.
+/// A recording as the daemon sends it: `transcribe`, then its bytes in
+/// frames of at most `frame` bytes.
+pub fn recording_in(id: &str, language: &str, bytes: &[u8], frame: usize) -> String {
+    let mut ops = format!(
+        "{{\"op\":\"transcribe\",\"id\":\"{id}\",\"language\":\"{language}\",\"bytes\":{}}}\n",
+        bytes.len()
+    );
+    for piece in bytes.chunks(frame) {
+        ops.push_str(&recording_op(id, piece));
+    }
+    ops
+}
+
+/// A recording in frames of the largest size the protocol allows.
+pub fn recording(id: &str, language: &str, bytes: &[u8]) -> String {
+    recording_in(id, language, bytes, MAX_FRAME_BYTES)
+}
+
+/// One `recording` frame.
+pub fn recording_op(id: &str, data: &[u8]) -> String {
+    format!(
+        "{{\"op\":\"recording\",\"id\":\"{id}\",\"data\":\"{}\"}}\n",
+        BASE64.encode(data)
+    )
+}
+
+/// `stream_start` for a stream of the protocol's one audio shape.
+pub fn stream_start(id: &str, language: &str, live: bool) -> String {
+    format!(
+        "{{\"op\":\"stream_start\",\"id\":\"{id}\",\"language\":\"{language}\",\"live\":{live},\
+         \"sample_rate\":16000,\"format\":\"s16le\",\"channels\":1}}\n"
+    )
+}
+
+/// One `audio` frame carrying `samples` as base64 s16le.
 pub fn audio_op(id: &str, samples: &[i16]) -> String {
-    use base64::Engine as _;
     let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-    let pcm = base64::engine::general_purpose::STANDARD.encode(bytes);
-    format!("{{\"op\":\"audio\",\"id\":\"{id}\",\"pcm\":\"{pcm}\"}}")
+    format!(
+        "{{\"op\":\"audio\",\"id\":\"{id}\",\"pcm\":\"{}\"}}\n",
+        BASE64.encode(bytes)
+    )
 }
 
-/// Loud audio: `frames` frames of a tone the energy segmenter counts as speech.
-pub fn tone(frames: usize) -> Vec<i16> {
-    (0..frames * fermix_stt::vad::FRAME_SAMPLES)
-        .map(|i| ((i as f32 * 0.2).sin() * 8000.0) as i16)
-        .collect()
+/// `stream_end` for `id`.
+pub fn stream_end(id: &str) -> String {
+    format!("{{\"op\":\"stream_end\",\"id\":\"{id}\"}}\n")
 }
 
-/// Digital silence, `frames` frames long.
-pub fn silence(frames: usize) -> Vec<i16> {
-    vec![0; frames * fermix_stt::vad::FRAME_SAMPLES]
+/// `ping` with `id`.
+pub fn ping(id: &str) -> String {
+    format!("{{\"op\":\"ping\",\"id\":\"{id}\"}}\n")
 }
 
-/// The committed WAV fixture: 300 ms of 440 Hz, mono, 44.1 kHz.
-pub fn wav_fixture() -> String {
-    fixture_path("sine_440_44k1_mono.wav")
+/// `shutdown`.
+pub const SHUTDOWN: &str = "{\"op\":\"shutdown\"}\n";
+
+/// 100 ms of silence at 16 kHz.
+pub fn tenth() -> Vec<i16> {
+    vec![0; 1600]
 }
 
-/// A file that is not a media container.
-pub fn junk_fixture() -> String {
-    fixture_path("not_audio.amr")
+/// The committed WAV fixture's bytes: 300 ms of 440 Hz, mono, 44.1 kHz.
+pub fn wav_fixture() -> Vec<u8> {
+    fixture("sine_440_44k1_mono.wav")
 }
 
-fn fixture_path(name: &str) -> String {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+/// Bytes that are no media container.
+pub fn junk_fixture() -> Vec<u8> {
+    fixture("not_audio.amr")
+}
+
+/// A committed fixture's bytes.
+pub fn fixture(name: &str) -> Vec<u8> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
-        .join(name)
-        .display()
-        .to_string()
-}
-
-/// A directory that certainly exists, for ops that must carry a `model_dir`.
-pub fn model_dir() -> String {
-    env!("CARGO_MANIFEST_DIR").to_string()
+        .join(name);
+    std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }

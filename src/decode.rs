@@ -1,18 +1,22 @@
-//! Container decode: ogg / mp3 / m4a / mp4 / wav → 16 kHz mono s16le PCM.
+//! Container decode: ogg / mp3 / m4a / mp4 / wav bytes → 16 kHz mono s16le PCM.
 //!
-//! Entirely in-process via symphonia. The protocol forbids shelling out to
-//! ffmpeg, and the sidecar ships no external decoder.
+//! Entirely in-process: symphonia demuxes every container and decodes every
+//! codec but Opus, which libopus decodes (`crate::opus`). The protocol forbids
+//! shelling out to ffmpeg, and the sidecar ships no external decoder. The
+//! bytes arrive over the wire: the sidecar opens no file but its pack.
 
-use std::fs::File;
-use std::path::Path;
+use std::io::Cursor;
 
-use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
+use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
+use symphonia::core::packet::Packet;
 
+use crate::opus::{self, OpusDecoder};
 use crate::pcm::to_i16;
 use crate::resample::{MAX_INPUT_RATE, TARGET_RATE, to_target_rate};
 
@@ -49,15 +53,6 @@ impl Pcm {
 /// Why a decode did not produce PCM.
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
-    /// The file could not be opened or read.
-    #[error("cannot read {path}: {source}")]
-    Io {
-        /// The path that could not be read.
-        path: String,
-        /// The underlying filesystem error.
-        #[source]
-        source: std::io::Error,
-    },
     /// The container or codec is not one this build can decode.
     #[error("unsupported container: {detail}")]
     Unsupported {
@@ -72,53 +67,37 @@ pub enum DecodeError {
     },
 }
 
-/// Decode the container at `path` into 16 kHz mono PCM.
-pub fn decode_file(path: &Path) -> Result<Pcm, DecodeError> {
-    let file = File::open(path).map_err(|source| DecodeError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
-
-    let stream = MediaSourceStream::new(Box::new(file), Default::default());
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
-    }
-
+/// Decode a whole container's bytes into 16 kHz mono PCM.
+pub fn decode_bytes(bytes: Vec<u8>) -> Result<Pcm, DecodeError> {
+    let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
     let mut format = symphonia::default::get_probe()
         .probe(
-            &hint,
+            &Hint::new(),
             stream,
             FormatOptions::default(),
             MetadataOptions::default(),
         )
         .map_err(|e| DecodeError::Unsupported {
-            detail: format!("{} ({e})", path.display()),
+            detail: format!("not a container this build reads ({e})"),
         })?;
 
     let track = format
         .default_track(TrackType::Audio)
         .ok_or_else(|| DecodeError::Unsupported {
-            detail: format!("{} has no audio track", path.display()),
+            detail: "the recording has no audio track".to_string(),
         })?;
-    let track_id = track.id;
+    let (track_id, delay) = (track.id, track.delay.unwrap_or(0));
     let audio_params = track
         .codec_params
         .as_ref()
         .and_then(|p| p.audio())
         .ok_or_else(|| DecodeError::Unsupported {
-            detail: format!("{} has no audio codec parameters", path.display()),
+            detail: "the recording's audio track has no codec parameters".to_string(),
         })?
         .clone();
 
-    let mut decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
-        .map_err(|e| DecodeError::Unsupported {
-            detail: format!("no decoder for {}: {e}", path.display()),
-        })?;
-
+    let mut decoder = Decoder::open(&audio_params, delay)?;
     let mut mono = MonoAccumulator::default();
-    let mut interleaved: Vec<f32> = Vec::new();
     let mut bad_packets: u32 = 0;
 
     loop {
@@ -135,30 +114,89 @@ pub fn decode_file(path: &Path) -> Result<Pcm, DecodeError> {
             continue;
         }
 
-        let buffer = match decoder.decode(&packet) {
-            Ok(buffer) => buffer,
-            Err(e @ (SymphoniaError::DecodeError(_) | SymphoniaError::IoError(_)))
-                if bad_packets < MAX_BAD_PACKETS =>
-            {
+        match decoder.decode(&packet, &mut mono) {
+            Ok(()) => {}
+            Err(Bad::Corrupt(e)) if bad_packets < MAX_BAD_PACKETS => {
                 bad_packets += 1;
                 eprintln!("fermix-stt: skipping corrupt packet ({bad_packets}): {e}");
-                continue;
             }
-            Err(e) => {
+            Err(Bad::Corrupt(e)) => {
                 return Err(DecodeError::Failed {
                     detail: format!("decoder error after {bad_packets} skipped packets: {e}"),
                 });
             }
-        };
-
-        let spec = buffer.spec();
-        let (rate, channels) = (spec.rate(), spec.channels().count());
-        interleaved.resize(buffer.samples_interleaved(), 0.0);
-        buffer.copy_to_slice_interleaved(interleaved.as_mut_slice());
-        mono.push(rate, channels, &interleaved)?;
+            Err(Bad::Refused(e)) => return Err(e),
+        }
     }
 
     mono.finish()
+}
+
+/// Why one packet gave no audio.
+enum Bad {
+    /// The packet is damaged; a few are skipped.
+    Corrupt(String),
+    /// The recording as a whole cannot be decoded.
+    Refused(DecodeError),
+}
+
+/// The decoder for the recording's codec: symphonia's own, or libopus.
+enum Decoder {
+    Symphonia {
+        decoder: Box<dyn AudioDecoder>,
+        interleaved: Vec<f32>,
+    },
+    Opus(OpusDecoder),
+}
+
+impl Decoder {
+    /// The decoder for `params`; `delay` is the frames the encoder put
+    /// before the audio, which only Opus is decoded here with.
+    fn open(params: &AudioCodecParameters, delay: u32) -> Result<Self, DecodeError> {
+        if params.codec == CODEC_ID_OPUS {
+            let channels = params.channels.as_ref().map_or(0, |c| c.count());
+            return OpusDecoder::new(channels, delay)
+                .map(Decoder::Opus)
+                .map_err(|detail| DecodeError::Unsupported { detail });
+        }
+        let decoder = symphonia::default::get_codecs()
+            .make_audio_decoder(params, &AudioDecoderOptions::default())
+            .map_err(|e| DecodeError::Unsupported {
+                detail: format!("no decoder for the recording's audio: {e}"),
+            })?;
+        Ok(Decoder::Symphonia {
+            decoder,
+            interleaved: Vec::new(),
+        })
+    }
+
+    /// One packet's audio, added to `mono`.
+    fn decode(&mut self, packet: &Packet, mono: &mut MonoAccumulator) -> Result<(), Bad> {
+        match self {
+            Decoder::Opus(opus) => {
+                let samples = opus.decode(packet).map_err(Bad::Corrupt)?;
+                mono.push(opus::RATE, 1, samples).map_err(Bad::Refused)
+            }
+            Decoder::Symphonia {
+                decoder,
+                interleaved,
+            } => {
+                let buffer = decoder.decode(packet).map_err(|e| match e {
+                    SymphoniaError::DecodeError(_) | SymphoniaError::IoError(_) => {
+                        Bad::Corrupt(e.to_string())
+                    }
+                    other => Bad::Refused(DecodeError::Failed {
+                        detail: format!("decoder error: {other}"),
+                    }),
+                })?;
+                let spec = buffer.spec();
+                let (rate, channels) = (spec.rate(), spec.channels().count());
+                interleaved.resize(buffer.samples_interleaved(), 0.0);
+                buffer.copy_to_slice_interleaved(interleaved.as_mut_slice());
+                mono.push(rate, channels, interleaved).map_err(Bad::Refused)
+            }
+        }
+    }
 }
 
 /// Accumulates interleaved packets as mono at the source rate, asserting the
@@ -277,8 +315,8 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_file_is_an_io_error() {
-        let err = decode_file(Path::new("/nonexistent/fermix-stt/missing.wav")).unwrap_err();
-        assert!(matches!(err, DecodeError::Io { .. }), "{err}");
+    fn bytes_that_are_no_container_are_unsupported() {
+        let err = decode_bytes(b"not audio at all".to_vec()).unwrap_err();
+        assert!(matches!(err, DecodeError::Unsupported { .. }), "{err}");
     }
 }

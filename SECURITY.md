@@ -25,9 +25,10 @@ it runs, so a fix reaches Fermix users with the engine release that pins it.
 
 ## Scope
 
-fermix-stt is Fermix's local speech-to-text sidecar (sherpa-onnx, Parakeet
-and Silero VAD) behind an NDJSON wire protocol. It transcribes audio on the
-owner's machine.
+fermix-stt is Fermix's local speech-to-text sidecar (TinyASR with Silero VAD,
+and libopus for voice notes) behind an NDJSON wire protocol. It transcribes
+audio on the owner's machine, reads only the language pack it is started with,
+and opens no socket.
 
 For the Fermix engine's own boundary (secret handling, the sandbox, channel
 ingress, signed upgrades), see the [Fermix security policy](https://github.com/tezra-io/fermix/blob/main/SECURITY.md).

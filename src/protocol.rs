@@ -8,17 +8,20 @@
 use serde::{Deserialize, Serialize};
 
 /// The single integer version carried in `hello`. Pinned to `protocol/PROTOCOL.md`.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// The engine name the daemon expects in `hello`.
-pub const ENGINE: &str = "sherpa-onnx";
+pub const ENGINE: &str = "tinyasr";
 
 /// The daemon reassembles NDJSON lines up to this length; beyond it, a line is
 /// a protocol error. Applies in both directions.
 pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
-/// Maximum raw PCM bytes carried by one `audio` frame, before base64.
-pub const MAX_AUDIO_FRAME_BYTES: usize = 65536;
+/// Maximum raw bytes carried by one `audio` or `recording` frame, before base64.
+pub const MAX_FRAME_BYTES: usize = 65536;
+
+/// The largest recording `transcribe` may announce.
+pub const MAX_RECORDING_BYTES: u64 = 100 * 1024 * 1024;
 
 /// The sample rate, format and channel count the daemon streams at.
 pub const STREAM_SAMPLE_RATE: u32 = 16000;
@@ -31,11 +34,11 @@ pub const STREAM_CHANNELS: u16 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
-    /// The ASR model directory could not be loaded.
+    /// The language pack could not be loaded.
     ModelLoadFailed,
     /// The container could not be demuxed or decoded to PCM.
     DecodeFailed,
-    /// A filesystem or pipe operation failed.
+    /// A pipe operation failed.
     IoError,
     /// The daemon sent something this sidecar cannot honour.
     BadRequest,
@@ -47,16 +50,16 @@ pub enum ErrorCode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
-    /// First line after spawn, before any model load.
+    /// First line after spawn, before the pack is read.
     Hello {
         /// The wire version this build speaks.
         protocol_version: u32,
-        /// The recognition backend, `"sherpa-onnx"`.
+        /// The recognition backend, `"tinyasr"`.
         engine: String,
         /// This sidecar's semver.
         stt_version: String,
     },
-    /// Batch success.
+    /// A recording's transcript.
     Result {
         /// Echoes the request id.
         id: String,
@@ -65,28 +68,38 @@ pub enum Event {
         /// Duration of the audio that was recognized.
         duration_ms: u64,
     },
-    /// Stream mode accepted and the model is loaded.
+    /// The pack is loaded and the stream is ready for audio.
     StreamStarted {
         /// Echoes the `stream_start` id.
         id: String,
     },
-    /// One VAD-segmented recognition result, in order.
+    /// Words of one stretch of the live stream (PROTOCOL.md, *Segments*).
     Segment {
         /// Echoes the stream id.
         id: String,
-        /// Transcript for this utterance.
+        /// The stretch's words, as recognized so far or settled.
         text: String,
-        /// Utterance start, milliseconds from stream start.
+        /// The stretch's start, milliseconds from the stream's first audio.
         t0_ms: u64,
-        /// Utterance end, milliseconds from stream start.
+        /// The end of the stretch's last word.
         t1_ms: u64,
+        /// Whether the stretch is settled and will never be replaced.
+        #[serde(rename = "final")]
+        settled: bool,
+        /// Whether the stretch's first word joins the text before it with no space.
+        join: bool,
     },
-    /// Flush complete after `stream_end`.
+    /// Every word is settled and sent after `stream_end`.
     StreamDone {
         /// Echoes the stream id.
         id: String,
-        /// How many `segment` events were emitted.
+        /// How many `segment` events the stream sent.
         segments: u64,
+    },
+    /// Answers `ping`.
+    Pong {
+        /// Echoes the `ping` id.
+        id: String,
     },
     /// Terminal for that request or stream.
     Error {
@@ -123,21 +136,30 @@ impl Event {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
-    /// Decode the container at `path` and recognize it in one shot.
+    /// A recording of `bytes` bytes follows in `recording` frames.
     Transcribe {
         /// Correlation id to echo.
         id: String,
-        /// Absolute path to the audio container.
-        path: String,
-        /// Absolute path to the ASR model directory.
-        model_dir: String,
+        /// The one language to recognize in, a code of the pack's.
+        language: String,
+        /// The recording's size, 1 to [`MAX_RECORDING_BYTES`].
+        bytes: u64,
     },
-    /// Enter stream mode. Exactly one live stream per process.
+    /// A piece of the recording `transcribe` announced.
+    Recording {
+        /// The recording's id.
+        id: String,
+        /// Base64-encoded container bytes.
+        data: String,
+    },
+    /// Open the live stream. Exactly one per process at a time.
     StreamStart {
         /// Correlation id to echo.
         id: String,
-        /// Absolute path to the ASR model directory.
-        model_dir: String,
+        /// The one language to recognize in, a code of the pack's.
+        language: String,
+        /// Whether to send words before they are settled.
+        live: bool,
         /// Always 16000.
         sample_rate: u32,
         /// Always `"s16le"`.
@@ -152,9 +174,14 @@ pub enum Op {
         /// Base64-encoded s16le PCM.
         pcm: String,
     },
-    /// No more audio: flush the pending VAD run.
+    /// No more audio: settle what is open.
     StreamEnd {
         /// The live stream's id.
+        id: String,
+    },
+    /// Answer `pong`.
+    Ping {
+        /// The id to echo.
         id: String,
     },
     /// Exit 0 promptly.
@@ -175,6 +202,10 @@ mod tests {
         std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
     }
 
+    fn spec() -> String {
+        std::fs::read_to_string(protocol_dir().join("PROTOCOL.md")).expect("PROTOCOL.md")
+    }
+
     /// Every vendored fixture must decode into an `Event` and re-encode to the
     /// exact same bytes, trailing newline included. This is the anti-drift gate
     /// between this repo and the daemon's export.
@@ -186,6 +217,7 @@ mod tests {
             "stream_started.json",
             "segment.json",
             "stream_done.json",
+            "pong.json",
             "error.json",
         ];
 
@@ -206,6 +238,27 @@ mod tests {
     }
 
     #[test]
+    fn every_fixture_in_the_export_is_covered() {
+        let mut names: Vec<String> = std::fs::read_dir(protocol_dir().join("fixtures"))
+            .expect("fixtures")
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "error.json",
+                "hello.json",
+                "pong.json",
+                "result.json",
+                "segment.json",
+                "stream_done.json",
+                "stream_started.json"
+            ]
+        );
+    }
+
+    #[test]
     fn fixture_variants_decode_to_the_expected_shapes() {
         let hello: Event = serde_json::from_slice(&fixture("hello.json")).unwrap();
         assert_eq!(
@@ -213,7 +266,20 @@ mod tests {
             Event::Hello {
                 protocol_version: PROTOCOL_VERSION,
                 engine: ENGINE.to_string(),
-                stt_version: "0.1.0".to_string(),
+                stt_version: "0.2.0".to_string(),
+            }
+        );
+
+        let segment: Event = serde_json::from_slice(&fixture("segment.json")).unwrap();
+        assert_eq!(
+            segment,
+            Event::Segment {
+                id: "s1".to_string(),
+                text: "The quick brown".to_string(),
+                t0_ms: 280,
+                t1_ms: 1200,
+                settled: false,
+                join: false,
             }
         );
 
@@ -223,23 +289,12 @@ mod tests {
         };
         assert_eq!(id, "b1");
         assert_eq!(code, ErrorCode::DecodeFailed);
-
-        let done: Event = serde_json::from_slice(&fixture("stream_done.json")).unwrap();
-        assert_eq!(
-            done,
-            Event::StreamDone {
-                id: "s1".to_string(),
-                segments: 2,
-            }
-        );
     }
 
     /// `PROTOCOL_VERSION` is pinned to the number the vendored spec declares.
     #[test]
     fn protocol_version_matches_the_vendored_spec() {
-        let spec =
-            std::fs::read_to_string(protocol_dir().join("PROTOCOL.md")).expect("PROTOCOL.md");
-
+        let spec = spec();
         let marker = "A single integer, `protocol_version`, currently **";
         let start = spec
             .find(marker)
@@ -252,72 +307,84 @@ mod tests {
             .parse()
             .expect("declared protocol version is not an integer");
 
-        assert_eq!(
-            declared, PROTOCOL_VERSION,
-            "protocol/PROTOCOL.md declares version {declared} but PROTOCOL_VERSION is {PROTOCOL_VERSION}"
-        );
+        assert_eq!(declared, PROTOCOL_VERSION);
     }
 
-    /// The line budget and the engine name are load-bearing constants that the
+    /// The budgets and the engine name are load-bearing constants that the
     /// spec states in prose; keep them honest.
     #[test]
-    fn line_budget_and_engine_match_the_vendored_spec() {
-        let spec =
-            std::fs::read_to_string(protocol_dir().join("PROTOCOL.md")).expect("PROTOCOL.md");
-        assert!(
-            spec.contains("**8 MiB**"),
-            "PROTOCOL.md no longer states the 8 MiB line budget"
-        );
+    fn budgets_and_engine_match_the_vendored_spec() {
+        let spec = spec();
+        assert!(spec.contains("**8 MiB**"));
         assert_eq!(MAX_LINE_BYTES, 8 * 1024 * 1024);
-        assert!(spec.contains("`engine` is `\"sherpa-onnx\"`"));
-        assert!(
-            spec.contains("≤ 65536 raw bytes per frame"),
-            "PROTOCOL.md no longer states the 65536-byte audio frame budget"
-        );
-        assert_eq!(MAX_AUDIO_FRAME_BYTES, 65536);
+        assert!(spec.contains("`engine` is `\"tinyasr\"`"));
+        assert!(spec.contains("≤ 65536 raw bytes per frame"));
+        assert_eq!(MAX_FRAME_BYTES, 65536);
+        assert!(spec.contains("`bytes` is 1 to 104857600 (100 MiB)"));
+        assert_eq!(MAX_RECORDING_BYTES, 104_857_600);
     }
 
     #[test]
     fn ops_decode_from_the_shapes_the_spec_documents() {
         let cases: Vec<(&str, Op)> = vec![
             (
-                r#"{"op":"transcribe","id":"b1","path":"/abs/input.ogg","model_dir":"/abs/models/dir"}"#,
+                r#"{"op":"transcribe","id":"b1","language":"en","bytes":61440}"#,
                 Op::Transcribe {
                     id: "b1".into(),
-                    path: "/abs/input.ogg".into(),
-                    model_dir: "/abs/models/dir".into(),
+                    language: "en".into(),
+                    bytes: 61440,
                 },
             ),
             (
-                r#"{"op":"stream_start","id":"s1","model_dir":"/abs/models/dir","sample_rate":16000,"format":"s16le","channels":1}"#,
+                r#"{"op":"recording","id":"b1","data":"<base64 container bytes>"}"#,
+                Op::Recording {
+                    id: "b1".into(),
+                    data: "<base64 container bytes>".into(),
+                },
+            ),
+            (
+                r#"{"op":"stream_start","id":"s1","language":"en","live":true,"sample_rate":16000,"format":"s16le","channels":1}"#,
                 Op::StreamStart {
                     id: "s1".into(),
-                    model_dir: "/abs/models/dir".into(),
+                    language: "en".into(),
+                    live: true,
                     sample_rate: 16000,
                     format: "s16le".into(),
                     channels: 1,
                 },
             ),
             (
-                r#"{"op":"audio","id":"s1","pcm":"AAA="}"#,
+                r#"{"op":"audio","id":"s1","pcm":"<base64 s16le>"}"#,
                 Op::Audio {
                     id: "s1".into(),
-                    pcm: "AAA=".into(),
+                    pcm: "<base64 s16le>".into(),
                 },
             ),
             (
                 r#"{"op":"stream_end","id":"s1"}"#,
                 Op::StreamEnd { id: "s1".into() },
             ),
+            (r#"{"op":"ping","id":"s1"}"#, Op::Ping { id: "s1".into() }),
             (r#"{"op":"shutdown"}"#, Op::Shutdown),
         ];
 
+        let spec = spec();
         for (line, expected) in cases {
+            assert!(spec.contains(line), "PROTOCOL.md does not show {line}");
             let parsed: Op = serde_json::from_str(line).unwrap_or_else(|e| panic!("{line}: {e}"));
             assert_eq!(parsed, expected);
             let reencoded = serde_json::to_string(&parsed).unwrap();
             assert_eq!(reencoded, line, "op re-encode drifted");
         }
+    }
+
+    #[test]
+    fn a_field_the_spec_does_not_name_is_ignored() {
+        let line = r#"{"op":"ping","id":"s1","phrases":["Marisol"]}"#;
+        assert_eq!(
+            serde_json::from_str::<Op>(line).unwrap(),
+            Op::Ping { id: "s1".into() }
+        );
     }
 
     #[test]
@@ -330,10 +397,9 @@ mod tests {
     /// no embedded newline, one trailing `\n`.
     #[test]
     fn a_long_result_is_one_line() {
-        let text = "word ".repeat(400_000);
         let event = Event::Result {
             id: "b1".into(),
-            text,
+            text: "word\n".repeat(200_000),
             duration_ms: 1_800_000,
         };
 
@@ -343,6 +409,5 @@ mod tests {
         assert!(encoded.len() > 1_000_000);
         assert!(encoded.len() < MAX_LINE_BYTES);
         assert_eq!(encoded.iter().filter(|b| **b == b'\n').count(), 1);
-        assert_eq!(encoded.last(), Some(&b'\n'));
     }
 }

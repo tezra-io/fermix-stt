@@ -10,9 +10,10 @@
 //! - [`session`] — the dispatch loop and every protocol obligation.
 //! - [`ndjson`] — line framing in both directions, with the 8 MiB ceiling.
 //! - [`protocol`] — serde types for every event and op.
-//! - [`decode`] / [`resample`] / [`pcm`] — container to 16 kHz mono s16le.
-//! - [`vad`] — segmentation of a live stream into utterances.
-//! - [`asr`] / [`engine`] — the recognition backend, picked at build time.
+//! - [`live`] — TinyASR's live events as the protocol's segments.
+//! - [`decode`] / [`opus`] / [`resample`] / [`pcm`] — container to 16 kHz mono PCM.
+//! - [`asr`] / [`engine`] — the recognition seam and TinyASR behind it.
+//! - `lock` — Linux only: Landlock and seccomp, applied before `hello`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -20,12 +21,15 @@
 pub mod asr;
 pub mod decode;
 pub mod engine;
+pub mod live;
+#[cfg(target_os = "linux")]
+pub mod lock;
 pub mod ndjson;
+pub mod opus;
 pub mod pcm;
 pub mod protocol;
 pub mod resample;
 pub mod session;
-pub mod vad;
 
 /// This sidecar's version, reported in `hello` as `stt_version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
