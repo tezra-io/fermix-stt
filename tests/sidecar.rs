@@ -1,19 +1,28 @@
 //! The shipped binary, spawned the way the daemon spawns it.
 //!
-//! These run against the default (null-engine) build: they prove framing,
-//! ordering and exit status, not transcription quality.
+//! The plain tests prove arguments, framing, ordering and exit status with no
+//! pack. The ignored ones recognize real speech with the en-ru-uk pack in
+//! `models/en-ru-uk/`, which `scripts/fetch-test-pack.sh` downloads and checks;
+//! CI runs them with `--include-ignored`.
 
 mod support;
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+use fermix_stt::decode::decode_bytes;
 use fermix_stt::protocol::{ENGINE, ErrorCode, Event, PROTOCOL_VERSION};
-use support::{audio_op, model_dir, silence, tone, wav_fixture};
+use support::{SHUTDOWN, audio_op, fixture, recording, stream_end, stream_start, wav_fixture};
 
-/// Feed `input` to a freshly spawned sidecar and collect (events, exit code).
-fn spawn_with(input: &str) -> (Vec<Event>, i32) {
+/// A folder that is certainly no pack.
+const NO_PACK: &str = "/nonexistent/fermix-stt/pack";
+
+/// Feed `input` to a sidecar spawned with `args` and collect (events, exit code).
+fn spawn(args: &[&str], input: &str) -> (Vec<Event>, i32) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_fermix-stt"))
+        .args(args)
+        .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -30,120 +39,61 @@ fn spawn_with(input: &str) -> (Vec<Event>, i32) {
     drop(child.stdin.take());
 
     let output = child.wait_with_output().expect("wait for the sidecar");
-    let events = String::from_utf8(output.stdout)
-        .expect("stdout must be UTF-8")
-        .lines()
-        .map(|line| {
-            serde_json::from_str(line).unwrap_or_else(|e| panic!("undecodable event {line}: {e}"))
-        })
-        .collect();
+    let code = output
+        .status
+        .code()
+        .expect("the sidecar must exit, not be signalled");
+    (support::events(&output.stdout), code)
+}
 
-    (
-        events,
-        output
-            .status
-            .code()
-            .expect("the sidecar must exit, not be signalled"),
-    )
+fn exit_code(args: &[&str]) -> Option<i32> {
+    Command::new(env!("CARGO_BIN_EXE_fermix-stt"))
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the sidecar")
+        .status
+        .code()
 }
 
 #[test]
 fn hello_arrives_before_anything_else_and_eof_exits_zero() {
-    let (events, code) = spawn_with("");
+    let (events, code) = spawn(&["--pack", NO_PACK], "");
     assert_eq!(code, 0);
-    assert_eq!(events.len(), 1);
-
-    let Event::Hello {
-        protocol_version,
-        engine,
-        stt_version,
-    } = &events[0]
-    else {
-        panic!("expected hello, got {:?}", events[0]);
-    };
-    assert_eq!(*protocol_version, PROTOCOL_VERSION);
-    assert_eq!(engine, ENGINE);
-    assert_eq!(stt_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        events,
+        vec![Event::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            engine: ENGINE.to_string(),
+            stt_version: env!("CARGO_PKG_VERSION").to_string(),
+        }]
+    );
 }
 
 #[test]
 fn shutdown_exits_zero() {
-    let (events, code) = spawn_with("{\"op\":\"shutdown\"}\n");
+    let (events, code) = spawn(&["--pack", NO_PACK], SHUTDOWN);
     assert_eq!(code, 0);
     assert_eq!(events.len(), 1, "{events:?}");
 }
 
 #[test]
-fn a_batch_request_round_trips_through_the_binary() {
+fn a_missing_pack_fails_each_request_and_the_process_stays() {
     let input = format!(
-        "{{\"op\":\"transcribe\",\"id\":\"b1\",\"path\":\"{}\",\"model_dir\":\"{}\"}}\n\
-         {{\"op\":\"shutdown\"}}\n",
-        wav_fixture(),
-        model_dir()
+        "{}{}{SHUTDOWN}",
+        recording("b1", "en", &wav_fixture()),
+        stream_start("s1", "en", true)
     );
-    let (events, code) = spawn_with(&input);
-
+    let (events, code) = spawn(&["--pack", NO_PACK], &input);
     assert_eq!(code, 0);
-    let Event::Result {
-        id, duration_ms, ..
-    } = &events[1]
-    else {
-        panic!("expected a result, got {:?}", events[1]);
-    };
-    assert_eq!(id, "b1");
-    assert_eq!(*duration_ms, 300);
-}
-
-#[test]
-fn a_stream_round_trips_through_the_binary() {
-    let mut audio = silence(2);
-    audio.extend(tone(8));
-
-    let mut input = format!(
-        "{{\"op\":\"stream_start\",\"id\":\"s1\",\"model_dir\":\"{}\",\
-         \"sample_rate\":16000,\"format\":\"s16le\",\"channels\":1}}\n",
-        model_dir()
-    );
-    for chunk in audio.chunks(16_384) {
-        input.push_str(&audio_op("s1", chunk));
-        input.push('\n');
+    for (event, expected) in events[1..].iter().zip(["b1", "s1"]) {
+        assert!(
+            matches!(event, Event::Error { id, code, .. }
+                if id == expected && *code == ErrorCode::ModelLoadFailed),
+            "{event:?}"
+        );
     }
-    input.push_str("{\"op\":\"stream_end\",\"id\":\"s1\"}\n{\"op\":\"shutdown\"}\n");
-
-    let (events, code) = spawn_with(&input);
-    assert_eq!(code, 0);
-    assert!(matches!(&events[1], Event::StreamStarted { id } if id == "s1"));
-    assert!(matches!(
-        events.last(),
-        Some(Event::StreamDone { segments: 1, .. })
-    ));
-}
-
-#[test]
-fn an_unknown_op_is_refused_by_the_binary() {
-    let (events, code) = spawn_with("{\"op\":\"nope\",\"id\":\"q1\"}\n");
-    assert_eq!(code, 0);
-    assert!(
-        matches!(&events[1], Event::Error { id, code, .. } if id == "q1" && *code == ErrorCode::BadRequest),
-        "{:?}",
-        events[1]
-    );
-}
-
-#[test]
-fn a_missing_model_directory_is_a_model_load_failure() {
-    let input = format!(
-        "{{\"op\":\"transcribe\",\"id\":\"b1\",\"path\":\"{}\",\
-         \"model_dir\":\"/nonexistent/fermix-stt/models\"}}\n",
-        wav_fixture()
-    );
-    let (events, code) = spawn_with(&input);
-    assert_eq!(code, 0);
-    assert!(
-        matches!(&events[1], Event::Error { code, .. } if *code == ErrorCode::ModelLoadFailed),
-        "{:?}",
-        events[1]
-    );
+    assert_eq!(events.len(), 3, "{events:?}");
 }
 
 #[test]
@@ -160,10 +110,162 @@ fn the_binary_reports_its_version() {
 }
 
 #[test]
-fn unexpected_arguments_exit_nonzero() {
-    let output = Command::new(env!("CARGO_BIN_EXE_fermix-stt"))
-        .arg("--transcribe-everything")
-        .output()
-        .expect("run with a bad argument");
-    assert_eq!(output.status.code(), Some(2));
+fn any_other_argument_list_exits_two() {
+    for args in [
+        &[][..],
+        &["--pack"][..],
+        &["--pack", "relative/pack"][..],
+        &["--pack", NO_PACK, "--extra"][..],
+        &["--model-dir", NO_PACK][..],
+    ] {
+        assert_eq!(exit_code(args), Some(2), "{args:?}");
+    }
+}
+
+// Real speech, with the pack.
+
+fn pack() -> String {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models/en-ru-uk");
+    assert!(
+        dir.join("model.tzf").is_file() && dir.join("silero_vad.onnx").is_file(),
+        "{} holds no pack: run scripts/fetch-test-pack.sh",
+        dir.display()
+    );
+    dir.display().to_string()
+}
+
+/// The pangram the engine's transcription eval speaks, as an MP3.
+fn pangram() -> Vec<u8> {
+    fixture("speech_pangram.mp3")
+}
+
+fn words_of(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "needs models/en-ru-uk (scripts/fetch-test-pack.sh)"]
+fn a_recording_of_speech_is_recognized() {
+    let input = format!("{}{SHUTDOWN}", recording("b1", "en", &pangram()));
+    let (events, code) = spawn(&["--pack", &pack()], &input);
+    assert_eq!(code, 0);
+    let Event::Result { id, text, .. } = &events[1] else {
+        panic!("expected a result, got {:?}", events[1]);
+    };
+    assert_eq!(id, "b1");
+    let words = words_of(text);
+    for expected in ["quick", "brown", "fox", "jumps", "lazy", "dog"] {
+        assert!(
+            words.iter().any(|w| w == expected),
+            "{expected} missing from {text:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs models/en-ru-uk (scripts/fetch-test-pack.sh)"]
+fn an_opus_voice_note_is_recognized() {
+    let input = recording("b1", "en", &fixture("voice_note_pangram.ogg"));
+    let (events, code) = spawn(&["--pack", &pack()], &input);
+    assert_eq!(code, 0);
+    let Event::Result {
+        text, duration_ms, ..
+    } = &events[1]
+    else {
+        panic!("expected a result, got {:?}", events[1]);
+    };
+    assert_eq!(*duration_ms, 2592);
+    let words = words_of(text);
+    for expected in ["quick", "brown", "fox", "jumps", "lazy", "dog"] {
+        assert!(
+            words.iter().any(|w| w == expected),
+            "{expected} missing from {text:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs models/en-ru-uk (scripts/fetch-test-pack.sh)"]
+fn a_live_stream_of_speech_guesses_then_settles_every_word() {
+    let pcm = decode_bytes(pangram()).expect("the pangram decodes");
+    let mut input = stream_start("s1", "en", true);
+    // A tenth of a second a frame, as a dictation sends it; then a second of
+    // silence, so the last words settle on their own.
+    for chunk in pcm.samples().chunks(1600) {
+        input.push_str(&audio_op("s1", chunk));
+    }
+    for _ in 0..10 {
+        input.push_str(&audio_op("s1", &[0; 1600]));
+    }
+    input.push_str(&stream_end("s1"));
+
+    let (events, code) = spawn(&["--pack", &pack()], &input);
+    assert_eq!(code, 0);
+    assert_eq!(
+        events[1],
+        Event::StreamStarted {
+            id: "s1".to_string()
+        }
+    );
+    let Some(Event::StreamDone { segments, .. }) = events.last() else {
+        panic!("expected stream_done last, got {:?}", events.last());
+    };
+    assert_eq!(*segments as usize, events.len() - 3);
+
+    let mut settled_to = 0;
+    let mut said = String::new();
+    let mut guesses = 0;
+    for event in &events[2..events.len() - 1] {
+        let Event::Segment {
+            text,
+            t0_ms,
+            t1_ms,
+            settled,
+            ..
+        } = event
+        else {
+            panic!("expected a segment, got {event:?}");
+        };
+        assert!(t0_ms <= t1_ms, "{event:?}");
+        assert!(
+            *t0_ms >= settled_to,
+            "a stretch starts before the last settled end: {event:?}"
+        );
+        if *settled {
+            settled_to = *t1_ms;
+            said.push(' ');
+            said.push_str(text);
+        } else {
+            guesses += 1;
+        }
+    }
+    assert!(
+        guesses > 0,
+        "a live stream shows words before they settle: {events:?}"
+    );
+    let words = words_of(&said);
+    for expected in ["quick", "brown", "fox", "jumps", "lazy", "dog"] {
+        assert!(
+            words.iter().any(|w| w == expected),
+            "{expected} missing from {said:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs models/en-ru-uk (scripts/fetch-test-pack.sh)"]
+fn a_language_the_pack_lacks_is_refused_with_the_ones_it_has() {
+    let (events, _) = spawn(&["--pack", &pack()], &stream_start("s1", "fr", true));
+    let Event::Error { id, code, message } = &events[1] else {
+        panic!("expected an error, got {:?}", events[1]);
+    };
+    assert_eq!((id.as_str(), *code), ("s1", ErrorCode::BadRequest));
+    for language in ["en", "ru", "uk"] {
+        assert!(message.contains(language), "{message}");
+    }
 }

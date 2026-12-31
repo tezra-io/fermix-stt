@@ -1,23 +1,29 @@
 //! The dispatch loop: one request in flight, one reply per request.
 //!
-//! Every obligation the daemon encodes in its test fake lives here — hello
-//! first, `bad_request` for anything unexpected (never silence), a terminal
-//! event per request, and exit 0 on `shutdown` or stdin EOF.
+//! Every obligation of PROTOCOL.md lives here: hello first, `bad_request` for
+//! anything unexpected (never silence) ending what was in flight, a terminal
+//! event per request, `pong` for every `ping`, and exit 0 on `shutdown` or
+//! stdin EOF.
+//!
+//! A recording and a stream are each a scope of their own: the loop reads the
+//! lines that belong to it until it is over, so nothing else can interleave,
+//! and a stream's listener borrows the pack it loaded for exactly that long.
 
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
-use crate::asr::{Engine, Recognizer};
-use crate::decode::{self, DecodeError};
+use crate::asr::{Engine, Listener};
+use crate::decode;
+use crate::live::{self, Stretches};
 use crate::ndjson::{EventWriter, Line, LineReader};
 use crate::pcm;
 use crate::protocol::{
-    ErrorCode, Event, MAX_AUDIO_FRAME_BYTES, Op, STREAM_CHANNELS, STREAM_FORMAT, STREAM_SAMPLE_RATE,
+    ErrorCode, Event, MAX_FRAME_BYTES, MAX_RECORDING_BYTES, Op, STREAM_CHANNELS, STREAM_FORMAT,
+    STREAM_SAMPLE_RATE,
 };
-use crate::vad::Segmenter;
 
 /// Whether the loop should keep reading.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -28,280 +34,312 @@ pub enum Flow {
     Stop,
 }
 
-/// The live stream, if one is open. Exactly one may exist at a time.
-struct Stream {
+/// The next line, read.
+enum Next {
+    /// An op.
+    Op(Op),
+    /// stdin closed.
+    Eof,
+    /// A line that is no op: refused, and it ends what is in flight.
+    Bad {
+        /// The line's `id`, when one could be read.
+        id: String,
+        /// Why it was refused.
+        detail: String,
+    },
+}
+
+/// What `stream_start` asks for.
+struct StreamRequest {
     id: String,
-    recognizer: Box<dyn Recognizer>,
-    segmenter: Box<dyn Segmenter>,
-    emitted: u64,
+    language: String,
+    live: bool,
 }
 
 /// One sidecar process's protocol state.
-pub struct Session<W: Write> {
+pub struct Session<R: BufRead, W: Write> {
     engine: Box<dyn Engine>,
+    pack: PathBuf,
+    lines: LineReader<R>,
     out: EventWriter<W>,
-    stream: Option<Stream>,
 }
 
-impl<W: Write> Session<W> {
-    /// A session over `writer`, backed by `engine`. Nothing is loaded yet.
-    pub fn new(engine: Box<dyn Engine>, writer: W) -> Self {
-        Self {
-            engine,
-            out: EventWriter::new(writer),
-            stream: None,
-        }
-    }
+/// Announce, then dispatch until `shutdown` or EOF. `pack` is the one folder
+/// this process recognizes with.
+pub fn run<R: BufRead, W: Write>(
+    engine: Box<dyn Engine>,
+    pack: &Path,
+    reader: R,
+    writer: W,
+    stt_version: &str,
+) -> std::io::Result<()> {
+    let mut session = Session {
+        engine,
+        pack: pack.to_path_buf(),
+        lines: LineReader::new(reader),
+        out: EventWriter::new(writer),
+    };
+    session.out.write(&Event::hello(stt_version))?;
+    while session.idle()? == Flow::Continue {}
+    Ok(())
+}
 
-    /// Emit `hello`. Must be the first line and must precede any model load.
-    pub fn announce(&mut self, stt_version: &str) -> std::io::Result<()> {
-        self.out.write(&Event::hello(stt_version))
-    }
-
-    /// Handle one framed line.
-    pub fn handle(&mut self, line: Line) -> std::io::Result<Flow> {
-        match line {
-            Line::Eof => Ok(Flow::Stop),
-            Line::Oversize => {
-                self.refuse("", "line exceeds the 8 MiB protocol ceiling")?;
-                Ok(Flow::Continue)
-            }
-            Line::NotUtf8 => {
-                self.refuse("", "line is not valid UTF-8")?;
-                Ok(Flow::Continue)
-            }
-            Line::Text(text) => self.handle_text(&text),
-        }
-    }
-
-    fn handle_text(&mut self, text: &str) -> std::io::Result<Flow> {
-        let op: Op = match serde_json::from_str(text) {
-            Ok(op) => op,
-            Err(e) => {
-                let id = id_hint(text);
-                self.refuse(&id, format!("unhandled op: {e}"))?;
-                return Ok(Flow::Continue);
-            }
+impl<R: BufRead, W: Write> Session<R, W> {
+    /// Read one op with nothing in flight and do what it asks.
+    fn idle(&mut self) -> std::io::Result<Flow> {
+        let op = match self.next()? {
+            Next::Eof => return Ok(Flow::Stop),
+            Next::Bad { id, detail } => return self.refuse(&id, detail),
+            Next::Op(op) => op,
         };
-
         match op {
             Op::Shutdown => Ok(Flow::Stop),
+            Op::Ping { id } => self.pong(id),
             Op::Transcribe {
                 id,
-                path,
-                model_dir,
-            } => {
-                self.on_transcribe(&id, &path, &model_dir)?;
-                Ok(Flow::Continue)
-            }
+                language,
+                bytes,
+            } => self.recording(&id, &language, bytes),
             Op::StreamStart {
                 id,
-                model_dir,
+                language,
+                live,
                 sample_rate,
                 format,
                 channels,
             } => {
-                self.on_stream_start(&id, &model_dir, sample_rate, &format, channels)?;
-                Ok(Flow::Continue)
+                if sample_rate != STREAM_SAMPLE_RATE
+                    || format != STREAM_FORMAT
+                    || channels != STREAM_CHANNELS
+                {
+                    let detail = format!(
+                        "stream must be {STREAM_SAMPLE_RATE} Hz {STREAM_FORMAT} x{STREAM_CHANNELS}, \
+                         got {sample_rate} Hz {format} x{channels}"
+                    );
+                    return self.refuse(&id, detail);
+                }
+                self.stream(StreamRequest { id, language, live })
             }
-            Op::Audio { id, pcm } => {
-                self.on_audio(&id, &pcm)?;
-                Ok(Flow::Continue)
-            }
-            Op::StreamEnd { id } => {
-                self.on_stream_end(&id)?;
-                Ok(Flow::Continue)
+            Op::Recording { id, .. } | Op::Audio { id, .. } | Op::StreamEnd { id } => {
+                self.refuse(&id, "nothing with that id is in flight")
             }
         }
     }
 
-    fn on_transcribe(&mut self, id: &str, path: &str, model_dir: &str) -> std::io::Result<()> {
-        if self.stream.is_some() {
-            return self.refuse(id, "a stream is already in flight");
-        }
-
-        let pcm_data = match decode::decode_file(Path::new(path)) {
-            Ok(pcm_data) => pcm_data,
-            Err(e) => {
-                let code = match e {
-                    DecodeError::Io { .. } => ErrorCode::IoError,
-                    DecodeError::Unsupported { .. } | DecodeError::Failed { .. } => {
-                        ErrorCode::DecodeFailed
-                    }
-                };
-                return self.out.write(&Event::error(id, code, e.to_string()));
-            }
+    fn next(&mut self) -> std::io::Result<Next> {
+        let text = match self.lines.next_line()? {
+            Line::Eof => return Ok(Next::Eof),
+            Line::Oversize => return Ok(bad("", "line exceeds the 8 MiB protocol ceiling")),
+            Line::NotUtf8 => return Ok(bad("", "line is not valid UTF-8")),
+            Line::Text(text) => text,
         };
-
-        let mut recognizer = match self.engine.load(Path::new(model_dir)) {
-            Ok(recognizer) => recognizer,
-            Err(e) => {
-                return self.out.write(&Event::error(id, e.code(), e.to_string()));
-            }
-        };
-
-        let duration_ms = pcm_data.duration_ms();
-        match recognizer.transcribe_batch(pcm_data.samples()) {
-            Ok(text) => self.out.write(&Event::Result {
-                id: id.to_string(),
-                text,
-                duration_ms,
-            }),
-            Err(e) => self.out.write(&Event::error(id, e.code(), e.to_string())),
-        }
-    }
-
-    fn on_stream_start(
-        &mut self,
-        id: &str,
-        model_dir: &str,
-        sample_rate: u32,
-        format: &str,
-        channels: u16,
-    ) -> std::io::Result<()> {
-        if self.stream.is_some() {
-            return self.refuse(id, "a stream is already in flight");
-        }
-        if sample_rate != STREAM_SAMPLE_RATE
-            || format != STREAM_FORMAT
-            || channels != STREAM_CHANNELS
-        {
-            return self.refuse(
-                id,
-                format!(
-                    "stream must be {STREAM_SAMPLE_RATE} Hz {STREAM_FORMAT} \
-                     x{STREAM_CHANNELS}, got {sample_rate} Hz {format} x{channels}"
-                ),
-            );
-        }
-
-        let segmenter = match self.engine.segmenter() {
-            Ok(segmenter) => segmenter,
-            Err(e) => {
-                return self.out.write(&Event::error(id, e.code(), e.to_string()));
-            }
-        };
-        let recognizer = match self.engine.load(Path::new(model_dir)) {
-            Ok(recognizer) => recognizer,
-            Err(e) => {
-                return self.out.write(&Event::error(id, e.code(), e.to_string()));
-            }
-        };
-
-        self.stream = Some(Stream {
-            id: id.to_string(),
-            recognizer,
-            segmenter,
-            emitted: 0,
-        });
-        self.out.write(&Event::StreamStarted { id: id.to_string() })
-    }
-
-    fn on_audio(&mut self, id: &str, payload: &str) -> std::io::Result<()> {
-        if !self.stream_matches(id) {
-            return self.refuse(id, "no live stream with that id");
-        }
-
-        let bytes = match BASE64.decode(payload) {
-            Ok(bytes) => bytes,
-            Err(e) => return self.refuse(id, format!("pcm is not valid base64: {e}")),
-        };
-        if bytes.len() > MAX_AUDIO_FRAME_BYTES {
-            return self.refuse(
-                id,
-                format!(
-                    "audio frame is {} bytes, over the {MAX_AUDIO_FRAME_BYTES}-byte ceiling",
-                    bytes.len()
-                ),
-            );
-        }
-        let samples = match pcm::from_le_bytes(&bytes) {
-            Ok(samples) => samples,
-            Err(e) => return self.refuse(id, e.to_string()),
-        };
-
-        let pushed = {
-            let stream = self.stream.as_mut().expect("checked above");
-            stream.segmenter.push(&samples)
-        };
-        match pushed {
-            Ok(utterances) => self.emit_segments(utterances),
-            Err(e) => self.fail_stream(ErrorCode::Internal, e.to_string()),
-        }
-    }
-
-    fn on_stream_end(&mut self, id: &str) -> std::io::Result<()> {
-        if !self.stream_matches(id) {
-            return self.refuse(id, "no live stream with that id");
-        }
-
-        let flushed = {
-            let stream = self.stream.as_mut().expect("checked above");
-            stream.segmenter.flush()
-        };
-        let utterances = match flushed {
-            Ok(utterances) => utterances,
-            Err(e) => return self.fail_stream(ErrorCode::Internal, e.to_string()),
-        };
-        self.emit_segments(utterances)?;
-
-        let Some(stream) = self.stream.take() else {
-            // emit_segments tore the stream down on a recognition error; that
-            // error was already the terminal event for this stream.
-            return Ok(());
-        };
-        self.out.write(&Event::StreamDone {
-            id: stream.id,
-            segments: stream.emitted,
+        Ok(match serde_json::from_str(&text) {
+            Ok(op) => Next::Op(op),
+            Err(e) => bad(&id_hint(&text), &format!("unhandled op: {e}")),
         })
     }
 
-    /// Recognize each utterance in order and emit a `segment` for every one
-    /// that produced text. A recognition failure is terminal for the stream.
-    fn emit_segments(&mut self, utterances: Vec<crate::vad::Utterance>) -> std::io::Result<()> {
-        for utterance in utterances {
-            let Some(stream) = self.stream.as_mut() else {
-                return Ok(());
-            };
-            let id = stream.id.clone();
-            let recognized = stream.recognizer.transcribe_segment(&utterance.pcm);
+    // A recording.
 
-            let text = match recognized {
-                Ok(text) => text,
-                Err(e) => return self.fail_stream(e.code(), e.to_string()),
-            };
-            if text.trim().is_empty() {
-                continue;
+    fn recording(&mut self, id: &str, language: &str, bytes: u64) -> std::io::Result<Flow> {
+        if !(1..=MAX_RECORDING_BYTES).contains(&bytes) {
+            let detail = format!("a recording is 1 to {MAX_RECORDING_BYTES} bytes, not {bytes}");
+            return self.refuse(id, detail);
+        }
+        let mut received: Vec<u8> = Vec::new();
+        while (received.len() as u64) < bytes {
+            match self.next()? {
+                Next::Eof | Next::Op(Op::Shutdown) => return Ok(Flow::Stop),
+                Next::Bad { detail, .. } => return self.refuse(id, detail),
+                Next::Op(Op::Ping { id }) => {
+                    self.pong(id)?;
+                }
+                Next::Op(Op::Recording { id: piece, data }) if piece == id => {
+                    match frame(&data).and_then(|data| fits(&received, data, bytes)) {
+                        Ok(data) => received.extend(data),
+                        Err(detail) => return self.refuse(id, detail),
+                    }
+                }
+                Next::Op(_other) => {
+                    return self.refuse(id, "only the recording's pieces may follow it");
+                }
             }
+        }
+        self.transcribe(id, language, received)?;
+        Ok(Flow::Continue)
+    }
 
-            if let Some(stream) = self.stream.as_mut() {
-                stream.emitted += 1;
+    fn transcribe(&mut self, id: &str, language: &str, bytes: Vec<u8>) -> std::io::Result<()> {
+        let decoded = match decode::decode_bytes(bytes) {
+            Ok(decoded) => decoded,
+            Err(e) => return self.fail(id, ErrorCode::DecodeFailed, e.to_string()),
+        };
+        let words = self
+            .engine
+            .load(&self.pack)
+            .and_then(|pack| pack.transcribe(language, &pcm::to_f32(decoded.samples())));
+        match words {
+            Ok(words) => self.out.write(&Event::Result {
+                id: id.to_string(),
+                text: live::text(&words),
+                duration_ms: decoded.duration_ms(),
+            }),
+            Err(e) => self.fail(id, e.code(), e.to_string()),
+        }
+    }
+
+    // A stream.
+
+    fn stream(&mut self, request: StreamRequest) -> std::io::Result<Flow> {
+        let id = request.id.as_str();
+        let pack = match self.engine.load(&self.pack) {
+            Ok(pack) => pack,
+            Err(e) => {
+                return self
+                    .fail(id, e.code(), e.to_string())
+                    .map(|()| Flow::Continue);
             }
-            self.out.write(&Event::Segment {
-                id,
-                text,
-                t0_ms: utterance.t0_ms,
-                t1_ms: utterance.t1_ms,
+        };
+        let mut listener = match pack.listen(&request.language) {
+            Ok(listener) => listener,
+            Err(e) => {
+                return self
+                    .fail(id, e.code(), e.to_string())
+                    .map(|()| Flow::Continue);
+            }
+        };
+        self.out
+            .write(&Event::StreamStarted { id: id.to_string() })?;
+        let mut stretches = Stretches::new(request.live);
+        let mut sent: u64 = 0;
+        loop {
+            match self.next()? {
+                Next::Eof | Next::Op(Op::Shutdown) => return Ok(Flow::Stop),
+                Next::Bad { detail, .. } => return self.refuse(id, detail),
+                Next::Op(Op::Ping { id }) => {
+                    self.pong(id)?;
+                }
+                Next::Op(Op::Audio { id: of, pcm }) if of == id => {
+                    let samples = match frame(&pcm).and_then(samples) {
+                        Ok(samples) => samples,
+                        Err(detail) => return self.refuse(id, detail),
+                    };
+                    let events = listener.push(&samples);
+                    if !self.send(id, &mut stretches, events, &mut sent)? {
+                        return Ok(Flow::Continue);
+                    }
+                }
+                Next::Op(Op::StreamEnd { id: of }) if of == id => {
+                    return self.settle(id, listener.as_mut(), &mut stretches, sent);
+                }
+                Next::Op(_other) => {
+                    return self.refuse(id, "only the stream's own ops may follow it");
+                }
+            }
+        }
+    }
+
+    fn settle(
+        &mut self,
+        id: &str,
+        listener: &mut dyn Listener,
+        stretches: &mut Stretches,
+        mut sent: u64,
+    ) -> std::io::Result<Flow> {
+        if self.send(id, stretches, listener.finish(), &mut sent)? {
+            self.out.write(&Event::StreamDone {
+                id: id.to_string(),
+                segments: sent,
             })?;
         }
-        Ok(())
+        Ok(Flow::Continue)
     }
 
-    /// Terminate the live stream with an error event.
-    fn fail_stream(&mut self, code: ErrorCode, message: String) -> std::io::Result<()> {
-        let Some(stream) = self.stream.take() else {
-            return Ok(());
-        };
-        self.out.write(&Event::error(&stream.id, code, message))
+    /// Sends the segments `events` make. `false` once the stream failed, its
+    /// error sent.
+    fn send(
+        &mut self,
+        id: &str,
+        stretches: &mut Stretches,
+        events: Vec<tinyasr::Event>,
+        sent: &mut u64,
+    ) -> std::io::Result<bool> {
+        for event in events {
+            match stretches.take(event) {
+                Ok(None) => {}
+                Ok(Some(segment)) => {
+                    *sent += 1;
+                    self.out.write(&Event::Segment {
+                        id: id.to_string(),
+                        text: segment.text,
+                        t0_ms: segment.t0_ms,
+                        t1_ms: segment.t1_ms,
+                        settled: segment.settled,
+                        join: segment.join,
+                    })?;
+                }
+                Err(e) => {
+                    self.fail(id, e.code(), e.to_string())?;
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
-    fn stream_matches(&self, id: &str) -> bool {
-        self.stream.as_ref().is_some_and(|s| s.id == id)
+    // Replies.
+
+    fn pong(&mut self, id: String) -> std::io::Result<Flow> {
+        self.out.write(&Event::Pong { id })?;
+        Ok(Flow::Continue)
     }
 
-    fn refuse(&mut self, id: &str, message: impl Into<String>) -> std::io::Result<()> {
+    fn fail(&mut self, id: &str, code: ErrorCode, message: String) -> std::io::Result<()> {
+        self.out.write(&Event::error(id, code, message))
+    }
+
+    fn refuse(&mut self, id: &str, message: impl Into<String>) -> std::io::Result<Flow> {
         self.out
-            .write(&Event::error(id, ErrorCode::BadRequest, message))
+            .write(&Event::error(id, ErrorCode::BadRequest, message))?;
+        Ok(Flow::Continue)
+    }
+}
+
+/// One frame's base64 payload, within the frame budget.
+fn frame(payload: &str) -> Result<Vec<u8>, String> {
+    let bytes = BASE64
+        .decode(payload)
+        .map_err(|e| format!("frame is not valid base64: {e}"))?;
+    if bytes.len() > MAX_FRAME_BYTES {
+        return Err(format!(
+            "frame is {} bytes, over the {MAX_FRAME_BYTES}-byte ceiling",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
+}
+
+/// A recording's piece, if it does not take the recording past what was announced.
+fn fits(received: &[u8], data: Vec<u8>, bytes: u64) -> Result<Vec<u8>, String> {
+    if (received.len() + data.len()) as u64 > bytes {
+        return Err(format!(
+            "the recording's pieces exceed the {bytes} bytes announced"
+        ));
+    }
+    Ok(data)
+}
+
+/// s16le bytes as normalized samples.
+fn samples(bytes: Vec<u8>) -> Result<Vec<f32>, String> {
+    pcm::from_le_bytes(&bytes)
+        .map(|samples| pcm::to_f32(&samples))
+        .map_err(|e| e.to_string())
+}
+
+fn bad(id: &str, detail: &str) -> Next {
+    Next::Bad {
+        id: id.to_string(),
+        detail: detail.to_string(),
     }
 }
 
@@ -316,23 +354,4 @@ fn id_hint(text: &str) -> String {
                 .map(str::to_string)
         })
         .unwrap_or_default()
-}
-
-/// Announce, then dispatch until `shutdown` or EOF.
-pub fn run<R: BufRead, W: Write>(
-    engine: Box<dyn Engine>,
-    reader: R,
-    writer: W,
-    stt_version: &str,
-) -> std::io::Result<()> {
-    let mut session = Session::new(engine, writer);
-    session.announce(stt_version)?;
-
-    let mut lines = LineReader::new(reader);
-    loop {
-        let line = lines.next_line()?;
-        if session.handle(line)? == Flow::Stop {
-            return Ok(());
-        }
-    }
 }

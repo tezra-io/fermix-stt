@@ -18,8 +18,8 @@ env:
   RUST_TOOLCHAIN: "1.97.1"
 
 jobs:
-  # Every released binary carries the real engine. This is also the first
-  # compile of the `sherpa` feature — CI runs default features only.
+  # Each target's binary recognizes real speech before it is signed and
+  # published; for linux-aarch64 this is the only run of the suite.
   build:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
@@ -50,21 +50,17 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
           rustc --version && cargo --version
 
-      - name: Stage the embedded Silero VAD model
-        run: scripts/fetch-silero-vad.sh
-
-      - name: Stage the pinned sherpa-onnx native library
-        run: scripts/fetch-sherpa-onnx.sh ${{ matrix.target }} "$RUNNER_TEMP/sherpa-onnx"
-
       - name: Build
-        env:
-          # sherpa-onnx-sys copies the archive staged above from this folder,
-          # and with it set never downloads one.
-          SHERPA_ONNX_ARCHIVE_DIR: ${{ runner.temp }}/sherpa-onnx
-        run: cargo build --release --locked --features sherpa --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Verify the binary answers
         run: ./target/${{ matrix.target }}/release/fermix-stt --version
+
+      - name: Fetch the test pack
+        run: scripts/fetch-test-pack.sh
+
+      - name: Recognize real speech with the release build
+        run: cargo test --release --locked --target ${{ matrix.target }} -- --include-ignored
 
       - name: Sign and notarize (macOS)
         if: startsWith(matrix.runner, 'macos')
@@ -131,6 +127,9 @@ jobs:
           mkdir -p "dist/${name}"
           cp "target/${{ matrix.target }}/release/fermix-stt" "dist/${name}/fermix-stt"
           cp LICENSE README.md "dist/${name}/"
+          # Built into the binary: TinyASR (Apache-2.0) and libopus (BSD-3-Clause).
+          cp vendor/tinyasr/LICENSE "dist/${name}/LICENSE-tinyasr"
+          cp licenses/libopus.txt "dist/${name}/LICENSE-libopus"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           # The bare binary is what the fermix daemon's SidecarInstaller
           # downloads (it pins a per-target URL + the binary's sha256 and
@@ -185,7 +184,7 @@ jobs:
           {
             echo "Local speech-to-text sidecar for the Fermix daemon."
             echo
-            echo "Wire \`protocol_version\` 1. See CHANGELOG.md for details."
+            echo "Wire \`protocol_version\` 2. See CHANGELOG.md for details."
             echo
             echo "## Pinning this release in fermix"
             echo

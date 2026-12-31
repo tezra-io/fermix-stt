@@ -4,6 +4,7 @@
 //! which the daemon does not read.
 
 use std::io::{self, BufReader};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use fermix_stt::{VERSION, engine, session};
@@ -16,14 +17,14 @@ const EXIT_IO: u8 = 3;
 
 fn main() -> ExitCode {
     match parse_args(std::env::args().skip(1)) {
-        Ok(Mode::Serve) => serve(),
+        Ok(Mode::Serve { pack }) => serve(pack),
         Ok(Mode::Version) => {
             println!("fermix-stt {VERSION}");
             ExitCode::SUCCESS
         }
         Err(message) => {
             eprintln!("fermix-stt: {message}");
-            eprintln!("usage: fermix-stt [--version]  (speaks NDJSON on stdin/stdout)");
+            eprintln!("usage: fermix-stt --pack <absolute dir> | --version");
             ExitCode::from(EXIT_USAGE)
         }
     }
@@ -31,29 +32,40 @@ fn main() -> ExitCode {
 
 /// What this invocation should do.
 enum Mode {
-    /// Speak the protocol on stdio.
-    Serve,
+    /// Speak the protocol on stdio, recognizing with the pack in `pack`.
+    Serve {
+        /// The one pack folder this process reads.
+        pack: PathBuf,
+    },
     /// Print the version and exit.
     Version,
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Mode, String> {
     let args: Vec<String> = args.collect();
-    match args.len() {
-        0 => Ok(Mode::Serve),
-        1 if args[0] == "--version" || args[0] == "-V" => Ok(Mode::Version),
+    match args.as_slice() {
+        [flag] if flag == "--version" || flag == "-V" => Ok(Mode::Version),
+        [flag, dir] if flag == "--pack" => {
+            let pack = PathBuf::from(dir);
+            if pack.is_absolute() {
+                Ok(Mode::Serve { pack })
+            } else {
+                Err(format!(
+                    "the pack folder must be an absolute path, not {dir}"
+                ))
+            }
+        }
         _ => Err(format!("unexpected arguments: {}", args.join(" "))),
     }
 }
 
-fn serve() -> ExitCode {
-    let engine = engine::compiled_in();
-    eprintln!("fermix-stt {VERSION} starting, engine={}", engine.name());
+fn serve(pack: PathBuf) -> ExitCode {
+    eprintln!("fermix-stt {VERSION} starting, pack={}", pack.display());
 
     let stdin = BufReader::new(io::stdin().lock());
     let stdout = io::stdout().lock();
 
-    match session::run(engine, stdin, stdout, VERSION) {
+    match session::run(engine::compiled_in(), &pack, stdin, stdout, VERSION) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("fermix-stt: pipe failed: {e}");

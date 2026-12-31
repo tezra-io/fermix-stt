@@ -1,14 +1,17 @@
 # Standalone package: declared explicitly so a parent directory can never
 # capture it into someone else's workspace.
 [workspace]
+# TinyASR's source, vendored as published: it is built as this package's
+# dependency and never linted as this package's own code.
+exclude = ["vendor/tinyasr"]
 
 [package]
 name = "fermix-stt"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "Local speech-to-text sidecar for the Fermix daemon: NDJSON over stdio, symphonia decode, sherpa-onnx recognition"
+description = "Local speech-to-text sidecar for the Fermix daemon: NDJSON over stdio, symphonia decode, TinyASR recognition"
 repository = "https://github.com/tezra-io/fermix-stt"
 readme = "README.md"
 publish = false
@@ -21,27 +24,22 @@ path = "src/main.rs"
 name = "fermix_stt"
 path = "src/lib.rs"
 
-[features]
-# Default build is hermetic: no native library, no model, no network.
-default = []
-# Real recognition. Pulls the sherpa-onnx native library (downloaded and linked
-# by the sherpa-onnx build script) and requires assets/silero_vad.onnx to exist.
-sherpa = ["dep:sherpa-onnx"]
-
 [dependencies]
 base64 = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+# libopus 1.6 (BSD-3-Clause), built from source and linked in statically by
+# opusic-sys: symphonia demuxes Ogg/Opus but has no Opus decoder. Needs cmake.
+opus = "0.4"
+# Apache-2.0, at commit c2e03f2 (vendor/tinyasr/SOURCE.md). Never the crates.io
+# release: tinyasr 0.1.0 there is GPL-3.0, published before the license change.
+tinyasr = { path = "vendor/tinyasr" }
 
 [dependencies.symphonia]
 version = "0.6"
 default-features = false
 features = ["aac", "adpcm", "alac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav"]
-
-[dependencies.sherpa-onnx]
-version = "1.13"
-optional = true
 
 [dev-dependencies]
 serde_json = "1"

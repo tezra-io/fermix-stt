@@ -21,8 +21,10 @@ env:
   RUST_TOOLCHAIN: "1.97.1"
 
 jobs:
-  # Default features only: hermetic, no native library, no model, no network.
-  # The `sherpa` build is the owner gate and runs in release.yml.
+  # The whole suite, real recognition included: the ignored tests recognize
+  # speech with the en-ru-uk pack, fetched at the revision the daemon pins and
+  # checked against its sha256. libopus builds from source with the runner's
+  # cmake.
   gates:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -52,8 +54,11 @@ jobs:
       - name: Build
         run: cargo build --locked
 
+      - name: Fetch the test pack
+        run: scripts/fetch-test-pack.sh
+
       - name: Test
-        run: cargo test --locked
+        run: cargo test --locked -- --include-ignored
 
       - name: Refuse a hand-edited protocol export
         # protocol/ is the daemon's export. A change here must come from

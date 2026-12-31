@@ -9,6 +9,46 @@ The wire `protocol_version` is versioned separately from this crate; see
 
 ## [Unreleased]
 
+Implements `protocol_version` 2. Recognition is TinyASR in place of
+sherpa-onnx and Parakeet, and a live stream now shows words while they are
+spoken.
+
+### Changed
+
+- **Recognizer:** TinyASR (Apache-2.0, vendored at commit `c2e03f2`) with its
+  Silero VAD, in place of sherpa-onnx, NeMo Parakeet TDT 0.6B v3 and the VAD
+  that was compiled in. The binary embeds no model and links no prebuilt native
+  library.
+- **One pack per process:** `fermix-stt --pack <dir>`, an absolute path to a
+  folder holding `model.tzf` and `silero_vad.onnx`. Requests no longer carry a
+  `model_dir`. A language the pack lacks is `bad_request`, naming the codes it
+  has.
+- **Recordings arrive on the wire:** `transcribe` announces a recording's size
+  and `recording` frames carry its bytes (at most 100 MiB). The sidecar opens
+  no file but its pack.
+- **Live streams:** `stream_start` takes `language` and `live`. A live stream
+  sends each stretch of speech as it is recognized (`final: false`), then
+  settled (`final: true`), all with the stretch's start; `join` says whether a
+  stretch is written straight after the text before it. A stream that is not
+  live sends settled stretches only.
+- `ping` is answered with `pong` at any time, including inside a recording or a
+  stream.
+- An op that does not fit what is in flight ends it with an error carrying the
+  in-flight request's id.
+
+### Added
+
+- Ogg/Opus decoding (Android and Telegram voice notes) through libopus 1.6,
+  built from source into the binary. Building needs cmake.
+- `scripts/fetch-test-pack.sh` and tests that recognize real speech with the
+  en-ru-uk pack; CI and every release build run them.
+- Release packages carry TinyASR's and libopus's licenses.
+
+### Removed
+
+- The null engine, the energy segmenter, `build.rs`, the embedded VAD model, the
+  `sherpa` feature and the scripts that fetched sherpa-onnx and Silero.
+
 ## [0.1.1] - 2026-09-22
 
 Implements `protocol_version` 1, unchanged. The recognizer is the one 0.1.0
